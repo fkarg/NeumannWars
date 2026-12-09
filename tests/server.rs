@@ -1,6 +1,6 @@
 use std::{io, num::NonZeroU16, time::Duration};
 
-use neumannwars::{server, spectator::Spectators};
+use neumannwars::{arena::SIZE, server, spectator::Spectators};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::{TcpListener, TcpStream},
@@ -122,6 +122,44 @@ async fn a_legacy_name_line_keeps_the_session_open() {
         assert_eq!(socket.read_u32_le().await?, 7);
         assert_eq!(socket.read_u32_le().await?, 0);
         assert_eq!(socket.read_u32_le().await?, 3);
+        Ok::<(), io::Error>(())
+    })
+    .await
+    .unwrap()
+    .unwrap();
+    task.abort();
+}
+
+#[tokio::test]
+async fn version_zero_enters_legacy_bot_mode_and_can_toggle_back() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let task = tokio::spawn(server::run(
+        listener,
+        Spectators::new(false),
+        NonZeroU16::new(30).unwrap(),
+        7,
+    ));
+    timeout(Duration::from_secs(3), async {
+        let mut socket = TcpStream::connect(address).await?;
+        prompt(&mut socket).await?;
+        socket.write_all(b"b 0\n").await?;
+        assert_eq!(socket.read_u32_le().await?, 1);
+        assert_eq!(socket.read_u32_le().await?, 0);
+        let x = positions(&mut socket, 1).await?[0][0];
+
+        let angle = if x < SIZE[0] / 2.0 { 180 } else { 0 };
+        socket
+            .write_all(format!("v 18\n{angle}\n").as_bytes())
+            .await?;
+        assert_eq!(socket.read_u32_le().await?, 4);
+        assert_eq!(socket.read_u32_le().await?, 0);
+        let count = socket.read_u32_le().await? as usize;
+        assert!((2..=2_000).contains(&count));
+        socket.read_exact(&mut vec![0; count * 8]).await?;
+
+        socket.write_all(b"b 0\n").await?;
+        prompt(&mut socket).await?;
         Ok::<(), io::Error>(())
     })
     .await

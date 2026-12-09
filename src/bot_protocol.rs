@@ -1,3 +1,5 @@
+const DEFAULT_BOT_VERSION: u32 = 4;
+
 #[derive(Debug, PartialEq)]
 pub enum Command<'a> {
     Name(&'a str),
@@ -17,7 +19,7 @@ fn number(text: &str) -> Option<f64> {
 pub fn parse(line: &[u8]) -> Option<Command<'_>> {
     let line = std::str::from_utf8(line).ok()?.trim_ascii();
     match line {
-        "b" => Some(Command::BotMode(4)),
+        "b" => Some(Command::BotMode(DEFAULT_BOT_VERSION)),
         "u" => Some(Command::Energy),
         "c" => Some(Command::Clear),
         "q" => Some(Command::Quit),
@@ -26,7 +28,13 @@ pub fn parse(line: &[u8]) -> Option<Command<'_>> {
                 let name = &name[..name.len().min(15)];
                 Some(Command::Name(name))
             }
-            Some(("b", version)) => Some(Command::BotMode(version.trim_ascii().parse().ok()?)),
+            Some(("b", version)) => {
+                let version = version.trim_ascii().parse().ok()?;
+                Some(Command::BotMode(match version {
+                    0 => DEFAULT_BOT_VERSION,
+                    version => version,
+                }))
+            }
             Some(("v", velocity)) => Some(Command::Velocity(number(velocity.trim_ascii())?)),
             _ => Some(Command::Aim(number(line)?)),
         },
