@@ -53,6 +53,11 @@ impl Replays {
             let mut writer: Option<GzEncoder<BoundedBuffer>> = None;
             while let Some(Recording { frame, final_frame }) = input.blocking_recv() {
                 if active_round != Some(frame.round) {
+                    if let Some(previous) = active_round
+                        && writer.is_some()
+                    {
+                        eprintln!("Replay for round {previous} is missing the final frame");
+                    }
                     active_round = Some(frame.round);
                     writer = Some(GzEncoder::new(
                         BoundedBuffer::default(),

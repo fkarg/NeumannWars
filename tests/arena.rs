@@ -39,7 +39,7 @@ fn a_fast_shot_that_crosses_a_probe_scores_and_stops_at_contact() {
     assert_ne!(*position, [120.0, 100.0]);
     let contact = trace.points.last().unwrap();
     assert!((contact[0] - 116.0).abs() < 0.01);
-    assert!((contact[1] - 100.0).abs() < 0.01);
+    assert!((f64::from(contact[0]) - 120.0).hypot(f64::from(contact[1]) - 100.0) <= 4.0);
 }
 
 #[test]

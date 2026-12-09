@@ -10,7 +10,6 @@ use std::{
     time::Duration,
 };
 
-use serde::Serialize;
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::{TcpListener, TcpStream},
@@ -19,10 +18,10 @@ use tokio::{
 };
 
 use crate::{
-    arena::{Arena, CAPACITY, SIZE, Trace, Update, Well},
+    arena::{Arena, CAPACITY, Update},
     bot_protocol::{Command, Event, parse},
-    round_clock::{Phase, TICKS_PER_SECOND},
-    spectator::{Frame, Spectators},
+    round_clock::TICKS_PER_SECOND,
+    spectator::Spectators,
 };
 
 const TICK_PERIOD: Duration = Duration::from_micros(1_000_000 / TICKS_PER_SECOND as u64);
@@ -115,81 +114,6 @@ impl Link {
     }
 }
 
-#[derive(Serialize)]
-struct PublicPlayer<'a> {
-    id: u32,
-    name: &'a str,
-    position: [f32; 2],
-}
-
-#[derive(Serialize)]
-struct Scene<'a> {
-    size: [f32; 2],
-    players: &'a [PublicPlayer<'a>],
-    traces: &'a [&'a Trace],
-    #[serde(skip_serializing_if = "Option::is_none")]
-    full: Option<FullScene<'a>>,
-}
-
-#[derive(Serialize)]
-struct FullScene<'a> {
-    wells: [Well; 2],
-    shots: Vec<&'a Trace>,
-    scores: Vec<(u32, u32)>,
-    end_card: bool,
-    ticks_remaining: u32,
-}
-
-fn publish(arena: &Arena, spectators: &Spectators, final_frame: bool) -> serde_json::Result<()> {
-    let players: Vec<_> = arena
-        .players()
-        .map(|player| PublicPlayer {
-            id: player.id,
-            name: &player.name,
-            position: player.position,
-        })
-        .collect();
-    let traces: Vec<_> = arena.traces().collect();
-    let scene = Scene {
-        size: SIZE,
-        players: &players,
-        traces: &traces,
-        full: None,
-    };
-    let full = Frame {
-        round: arena.clock.round(),
-        tick: arena.tick,
-        scene: Scene {
-            full: Some(FullScene {
-                wells: arena.wells(),
-                shots: arena.in_flight().collect(),
-                scores: arena
-                    .players()
-                    .map(|player| (player.id, player.score))
-                    .collect(),
-                end_card: final_frame || arena.clock.phase() == Phase::EndCard,
-                ticks_remaining: if final_frame {
-                    0
-                } else {
-                    arena.clock.ticks_remaining()
-                },
-            }),
-            ..scene
-        },
-    };
-    if final_frame {
-        return spectators.complete_round(full);
-    }
-    spectators.publish(
-        full,
-        Frame {
-            round: arena.clock.round(),
-            tick: arena.tick,
-            scene,
-        },
-    )
-}
-
 /// Run one arena until the listener fails or the caller shuts this task down.
 pub async fn run(
     listener: TcpListener,
@@ -203,7 +127,8 @@ pub async fn run(
     let mut generation = 0;
     let network_ticks = Arc::new(AtomicU64::new(0));
     let mut ticks = TickSchedule::new(Instant::now());
-    publish(&arena, &spectators, false)?;
+    let publisher = spectators.publisher()?;
+    publisher.capture(&arena, false);
 
     loop {
         tokio::select! {
@@ -229,16 +154,12 @@ pub async fn run(
                     for id in failed {
                         leave(&mut arena, &mut links, id);
                     }
-                    let mut final_frame = Ok(());
-                    let updates = arena.step_with_round_end(|arena| {
-                        final_frame = publish(arena, &spectators, true);
-                    });
-                    final_frame?;
+                    let updates = arena.step_with_round_end(|arena| publisher.capture(arena, true));
                     for update in updates {
                         broadcast_update(&arena, &mut links, update);
                     }
                     if arena.tick.is_multiple_of(6) {
-                        publish(&arena, &spectators, false)?;
+                        publisher.capture(&arena, false);
                     }
                 }
             }
