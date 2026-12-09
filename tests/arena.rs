@@ -176,3 +176,57 @@ fn a_shot_can_leave_the_visible_board_before_reaching_the_flight_boundary() {
     assert!(last < -500.0);
     assert!(finished.points[finished.points.len() - 2][0] >= -500.0);
 }
+
+#[test]
+fn the_seventeenth_launch_reuses_the_first_slot_even_if_another_is_empty() {
+    for an_early_finish in [false, true] {
+        let mut arena = Arena::new(NonZeroU16::new(30).unwrap(), 7);
+        arena.add_player(0);
+        let probe = arena.player(0).unwrap();
+        probe.position = [2.0, 100.0];
+        probe.speed = 1.0;
+        probe.energy = 200.0;
+
+        arena.queue_aim(0, 0.0);
+        arena.step();
+        if an_early_finish {
+            arena.player(0).unwrap().speed = 50.0;
+            arena.queue_aim(0, 180.0);
+            arena.step();
+            for _ in 0..12 {
+                arena.step();
+            }
+            assert_eq!(arena.traces().next().unwrap().angle, 180.0);
+            assert_eq!(arena.in_flight().count(), 1);
+            arena.player(0).unwrap().speed = 1.0;
+        } else {
+            arena.queue_aim(0, 1.0);
+            arena.step();
+        }
+        for launch in 2..16 {
+            arena.queue_aim(0, f64::from(launch));
+            let updates = arena.step();
+            assert!(
+                matches!(updates.as_slice(), [Update::Launched { player: 0, .. }]),
+                "launch {launch} was delayed"
+            );
+        }
+        assert_eq!(
+            arena.in_flight().count(),
+            if an_early_finish { 15 } else { 16 }
+        );
+
+        arena.queue_aim(0, 16.0);
+        assert!(matches!(
+            arena.step().as_slice(),
+            [Update::Launched {
+                player: 0,
+                angle: 16.0,
+                ..
+            }]
+        ));
+        let remaining: Vec<_> = arena.in_flight().map(|trace| trace.angle as u32).collect();
+        let wanted = if an_early_finish { 2..=16 } else { 1..=16 };
+        assert_eq!(remaining, wanted.collect::<Vec<_>>());
+    }
+}

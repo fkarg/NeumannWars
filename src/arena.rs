@@ -12,7 +12,7 @@ pub const CAPACITY: u32 = 12;
 const START_ENERGY: f64 = 20.0;
 const ENERGY_REFILL_PER_TICK: f64 = 2.0 / TICKS_PER_SECOND as f64;
 const ENERGY_CAP: f64 = 200.01;
-const MAX_SHOTS_PER_PLAYER: usize = 12;
+const SHOT_SLOTS: usize = 16;
 const MAX_PATH: usize = 2_000;
 const FLIGHT_MARGIN: f32 = 500.0;
 const MAX_VISIBLE_TRACES: usize = 36;
@@ -31,6 +31,8 @@ pub struct Player {
     pub speed: f64,
     #[serde(skip)]
     pending_aim: Option<f64>,
+    #[serde(skip)]
+    next_shot_slot: usize,
 }
 
 #[derive(Clone, Serialize)]
@@ -44,6 +46,7 @@ pub struct Trace {
 struct Shot {
     trace: Trace,
     velocity: [f32; 2],
+    slot: usize,
 }
 
 #[derive(Clone, Copy, Serialize)]
@@ -99,6 +102,7 @@ impl Arena {
                 energy: START_ENERGY,
                 speed: 10.0,
                 pending_aim: None,
+                next_shot_slot: 0,
             },
         );
     }
@@ -137,21 +141,19 @@ impl Arena {
     fn fire(&mut self, id: u32, angle: f64) -> Option<f64> {
         let player = self.players.get_mut(&id)?;
         let speed = player.speed;
-        if !(1.0..=50.0).contains(&speed)
-            || player.energy < speed
-            || self
-                .shots
-                .iter()
-                .filter(|shot| shot.trace.owner == id)
-                .count()
-                >= MAX_SHOTS_PER_PLAYER
-        {
+        if !(1.0..=50.0).contains(&speed) || player.energy < speed {
             return None;
         }
+        let slot = player.next_shot_slot;
+        player.next_shot_slot = (slot + 1) % SHOT_SLOTS;
+        // A launch replaces the previous occupant without reporting a finished trace.
+        self.shots
+            .retain(|shot| shot.trace.owner != id || shot.slot != slot);
         let heading = angle.to_radians();
         player.energy -= speed;
         player.pending_aim = None;
         self.shots.push(Shot {
+            slot,
             trace: Trace {
                 owner: id,
                 angle,
@@ -281,6 +283,7 @@ impl Arena {
                 player.score = 0;
                 player.energy = START_ENERGY;
                 player.pending_aim = None;
+                player.next_shot_slot = 0;
             }
             updates.push(Update::NewRound);
         }
@@ -373,6 +376,7 @@ mod tests {
             radius: WELL_RADIUS,
         });
         arena.shots.push(Shot {
+            slot: 0,
             trace: Trace {
                 owner: 0,
                 angle: 0.0,
