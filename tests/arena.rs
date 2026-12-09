@@ -38,7 +38,7 @@ fn a_fast_shot_that_crosses_a_probe_scores_and_stops_at_contact() {
     assert_eq!(arena.player(1).unwrap().position, *position);
     assert_ne!(*position, [120.0, 100.0]);
     let contact = trace.points.last().unwrap();
-    assert!((contact[0] - 112.0).abs() < 0.01);
+    assert!((contact[0] - 116.0).abs() < 0.01);
     assert!((contact[1] - 100.0).abs() < 0.01);
 }
 

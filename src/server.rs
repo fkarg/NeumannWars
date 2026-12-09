@@ -530,7 +530,7 @@ mod tests {
             assert_eq!(client.read_f32_le().await.unwrap(), 100.0);
             let x = client.read_f32_le().await.unwrap();
             let y = client.read_f32_le().await.unwrap();
-            assert!((x - 120.0).hypot(y - 100.0) < 8.1);
+            assert!((f64::from(x) - 120.0).hypot(f64::from(y) - 100.0) <= 4.0);
             assert_eq!(client.read_u32_le().await.unwrap(), 3);
             assert_eq!(client.read_u32_le().await.unwrap(), 1);
             assert_eq!(

@@ -16,7 +16,7 @@ const MAX_SHOTS_PER_PLAYER: usize = 12;
 const MAX_PATH: usize = 450;
 const MAX_VISIBLE_TRACES: usize = 36;
 const WELL_RADIUS: f32 = 28.0;
-const PROBE_RADIUS: f32 = 8.0;
+const PROBE_RADIUS: f32 = 4.0;
 const INNER_BERTH: f32 = 0.30;
 const OUTER_BERTH: f32 = 0.40;
 
@@ -219,11 +219,12 @@ impl Arena {
                     );
                 let contact = contacts
                     .filter_map(|(center, radius, target)| {
-                        contact_time([x, y], next, center, radius).map(|t| (t, target))
+                        contact_time([x, y], next, center, radius)
+                            .map(|t| (t, center, radius, target))
                     })
                     .min_by(|a, b| a.0.total_cmp(&b.0));
-                let end = contact.map_or(next, |(t, _)| {
-                    [x + (next[0] - x) * t, y + (next[1] - y) * t]
+                let end = contact.map_or(next, |(t, center, radius, _)| {
+                    contact_point([x, y], next, center, radius, t)
                 });
                 shot.trace.points.push(end);
                 if contact.is_none()
@@ -243,7 +244,7 @@ impl Arena {
                 }
                 self.traces.push_back(trace.clone());
                 updates.push(Update::Finished(trace));
-                if let Some((_, Some(id))) = contact {
+                if let Some((_, _, _, Some(id))) = contact {
                     self.players.get_mut(&owner).unwrap().score += 1;
                     let target = self.players.get_mut(&id).unwrap();
                     let outer = berth(id, round, OUTER_BERTH);
@@ -298,9 +299,13 @@ fn generate_wells() -> [Well; 2] {
 }
 
 /// Earliest intersection of a traveled segment with a circular target.
-fn contact_time(start: [f32; 2], end: [f32; 2], center: [f32; 2], radius: f32) -> Option<f32> {
-    let [dx, dy] = [end[0] - start[0], end[1] - start[1]];
-    let [x, y] = [start[0] - center[0], start[1] - center[1]];
+fn contact_time(start: [f32; 2], end: [f32; 2], center: [f32; 2], radius: f32) -> Option<f64> {
+    let [sx, sy] = start.map(f64::from);
+    let [ex, ey] = end.map(f64::from);
+    let [cx, cy] = center.map(f64::from);
+    let radius = f64::from(radius);
+    let [dx, dy] = [ex - sx, ey - sy];
+    let [x, y] = [sx - cx, sy - cy];
     let c = x * x + y * y - radius * radius;
     if c <= 0.0 {
         return Some(0.0);
@@ -315,6 +320,36 @@ fn contact_time(start: [f32; 2], end: [f32; 2], center: [f32; 2], radius: f32) -
     (0.0..=1.0).contains(&entry).then_some(entry)
 }
 
+fn contact_point(
+    start: [f32; 2],
+    end: [f32; 2],
+    center: [f32; 2],
+    radius: f32,
+    t: f64,
+) -> [f32; 2] {
+    let point = std::array::from_fn(|axis| {
+        let start = f64::from(start[axis]);
+        (start + (f64::from(end[axis]) - start) * t) as f32
+    });
+    let dx = f64::from(point[0]) - f64::from(center[0]);
+    let dy = f64::from(point[1]) - f64::from(center[1]);
+    if dx.hypot(dy) <= f64::from(radius) {
+        return point;
+    }
+
+    // The binary protocol rounds coordinates to f32. When rounding puts the
+    // contact outside the circle, use the adjacent representable position inward.
+    std::array::from_fn(|axis| {
+        if point[axis] < center[axis] {
+            point[axis].next_up()
+        } else if point[axis] > center[axis] {
+            point[axis].next_down()
+        } else {
+            point[axis]
+        }
+    })
+}
+
 fn berth(id: u32, round: u64, radius: f32) -> [f32; 2] {
     let bearing = id as f32 / CAPACITY as f32 * std::f32::consts::TAU + round as f32 * 0.415;
     [
@@ -326,6 +361,21 @@ fn berth(id: u32, round: u64, radius: f32) -> [f32; 2] {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rounded_wire_endpoint_stays_inside_the_hit_radius() {
+        let start = [1180.0, 1000.1];
+        let end = [1220.0, 1000.1];
+        let center = [1200.0, 1000.0];
+        let time = contact_time(start, end, center, 4.0).unwrap();
+        let rounded = (1180.0 + 40.0 * time) as f32;
+        let dy = f64::from(start[1]) - 1000.0;
+        assert!((f64::from(rounded) - 1200.0).hypot(dy) > 4.0);
+
+        let point = contact_point(start, end, center, 4.0, time);
+        assert_eq!(point, [rounded.next_up(), start[1].next_down()]);
+        assert!((f64::from(point[0]) - 1200.0).hypot(f64::from(point[1]) - 1000.0) <= 4.0);
+    }
 
     #[test]
     fn round_end_captures_a_last_tick_hit_before_resetting_scores() {
