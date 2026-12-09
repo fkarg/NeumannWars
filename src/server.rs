@@ -28,6 +28,8 @@ const TICK_PERIOD: Duration = Duration::from_micros(1_000_000 / TICKS_PER_SECOND
 const MAX_CATCH_UP_TICKS: u32 = 5;
 
 const OUTPUT_LIMIT: usize = 256;
+const MAX_READ_BYTES: usize = 128;
+const MAX_INPUTS_PER_TICK: usize = 256;
 const MAX_LINE_BYTES: usize = 126;
 const WRITE_TIMEOUT: Duration = Duration::from_secs(2);
 const STARTUP_TIMEOUT: Duration = Duration::from_secs(10);
@@ -87,7 +89,7 @@ impl RemoteBudget {
 }
 
 enum Input {
-    Line(u32, u64, Vec<u8>),
+    Lines(u32, u64, Vec<Vec<u8>>),
     Closed(u32, u64),
 }
 
@@ -136,18 +138,28 @@ pub async fn run(
                 for _ in 0..ticks.take_due(Instant::now()) {
                     // Count ticks the server actually runs, across all rounds.
                     network_ticks.fetch_add(1, Ordering::Relaxed);
-                    // A fixed bound protects the simulation under continuous input.
-                    for _ in 0..256 {
+                    // Finish each read together. At most one bounded batch crosses the limit.
+                    let mut remaining = MAX_INPUTS_PER_TICK;
+                    while remaining > 0 {
                         let Ok(message) = input.try_recv() else { break };
-                        let (id, received_generation) = match &message {
-                            Input::Line(id, generation, _) | Input::Closed(id, generation) => (*id, *generation),
+                        let (id, received_generation, count) = match &message {
+                            Input::Lines(id, generation, lines) => (*id, *generation, lines.len()),
+                            Input::Closed(id, generation) => (*id, *generation, 1),
                         };
+                        remaining = remaining.saturating_sub(count);
                         if !links.get(&id).is_some_and(|link| link.generation == received_generation && !link.failed) {
                             continue;
                         }
                         match message {
                             Input::Closed(..) => leave(&mut arena, &mut links, id),
-                            Input::Line(_, _, line) => process_line(&mut arena, &mut links, id, &line),
+                            Input::Lines(_, _, lines) => {
+                                for line in lines {
+                                    process_line(&mut arena, &mut links, id, &line);
+                                    if !links.get(&id).is_some_and(|link| !link.failed) {
+                                        break;
+                                    }
+                                }
+                            }
                         }
                     }
                     let failed: Vec<_> = links.iter().filter_map(|(&id, link)| link.failed.then_some(id)).collect();
@@ -287,7 +299,7 @@ async fn connection(
     socket.set_nodelay(true)?;
     let (mut reader, mut writer) = socket.split();
     timeout(WRITE_TIMEOUT, writer.write_all(WELCOME)).await??;
-    let mut input = [0; 1024];
+    let mut input = [0; MAX_READ_BYTES];
     let mut line = Vec::new();
     let mut remote =
         remote_ticks.map(|ticks| (ticks, RemoteBudget::new(ticks.load(Ordering::Relaxed))));
@@ -304,21 +316,10 @@ async fn connection(
                 {
                     return Ok(());
                 }
-                for &byte in &input[..count] {
-                    match byte {
-                        b'\r' | b'\n' if line.is_empty() => {}
-                        b'\r' | b'\n' => {
-                            if parse(&line).is_some() {
-                                deadline.as_mut().reset(Instant::now() + IDLE_TIMEOUT);
-                            }
-                            if tx.try_send(Input::Line(id, generation, std::mem::take(&mut line))).is_err() {
-                                return Ok(());
-                            }
-                        }
-                        // Legacy clients retain a printable prefix of each line.
-                        b' '..=b'~' if line.len() < MAX_LINE_BYTES => line.push(byte),
-                        _ => {}
-                    }
+                match submit_read(&input[..count], &mut line, id, generation, tx) {
+                    Some(true) => deadline.as_mut().reset(Instant::now() + IDLE_TIMEOUT),
+                    Some(false) => {}
+                    None => return Ok(()),
                 }
             }
             outgoing = rx.recv() => {
@@ -329,9 +330,60 @@ async fn connection(
     }
 }
 
+fn submit_read(
+    bytes: &[u8],
+    line: &mut Vec<u8>,
+    id: u32,
+    generation: u64,
+    tx: &mpsc::Sender<Input>,
+) -> Option<bool> {
+    let mut lines = Vec::new();
+    let mut recognized = false;
+    for &byte in bytes {
+        match byte {
+            b'\r' | b'\n' if line.is_empty() => {}
+            b'\r' | b'\n' => {
+                recognized = recognized || parse(line).is_some();
+                lines.push(std::mem::take(line));
+            }
+            // Legacy clients retain a printable prefix of each line.
+            b' '..=b'~' if line.len() < MAX_LINE_BYTES => line.push(byte),
+            _ => {}
+        }
+    }
+    if !lines.is_empty() {
+        tx.try_send(Input::Lines(id, generation, lines)).ok()?;
+    }
+    Some(recognized)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn one_read_submits_complete_lines_together_and_leaves_partial_input_buffered() {
+        // The arena can tick between queue entries. A launch and energy poll
+        // read together must reach it before that tick can execute the launch.
+        let (input, mut commands) = mpsc::channel(1);
+        let mut partial = Vec::new();
+        assert_eq!(
+            submit_read(b"v 18\r\n30\nu\nn bot", &mut partial, 1, 2, &input),
+            Some(true),
+            "all complete lines from one read must fit in one queue entry"
+        );
+        assert_eq!(partial, b"n bot");
+        assert!(matches!(
+            commands.try_recv(),
+            Ok(Input::Lines(1, 2, lines)) if lines == [b"v 18".to_vec(), b"30".to_vec(), b"u".to_vec()]
+        ));
+        assert_eq!(submit_read(b"\r\n", &mut partial, 1, 2, &input), Some(true));
+        assert!(matches!(
+            commands.try_recv(),
+            Ok(Input::Lines(1, 2, lines)) if lines == [b"n bot".to_vec()]
+        ));
+        assert!(partial.is_empty());
+    }
 
     #[test]
     fn only_legacy_localhost_addresses_are_unmetered() {
@@ -406,12 +458,12 @@ mod tests {
             let mut burst = vec![b'\n'; 510];
             burst.extend_from_slice(b"u\n");
             client.write_all(&burst).await.unwrap();
-            assert!(matches!(commands.recv().await, Some(Input::Line(0, 0, line)) if line == b"u"));
+            assert!(matches!(commands.recv().await, Some(Input::Lines(0, 0, lines)) if lines == [b"u".to_vec()]));
 
             // Refill a complete burst using tick progress, without 25 seconds of waiting.
             ticks.store(512 * 3, Ordering::Relaxed);
             client.write_all(&burst).await.unwrap();
-            assert!(matches!(commands.recv().await, Some(Input::Line(0, 0, line)) if line == b"u"));
+            assert!(matches!(commands.recv().await, Some(Input::Lines(0, 0, lines)) if lines == [b"u".to_vec()]));
         })
         .await
         .unwrap();
