@@ -41,3 +41,18 @@ cargo fmt --all -- --check
 cargo clippy --locked --all-targets -- -D warnings
 cargo test --locked
 ```
+
+
+## Compare the legacy bot protocol
+
+Start an empty NewtonWars instance on localhost port 3490. Use `-roundtime 4` for a short reference round. Start NeumannWars on a different port, then run the probe from another terminal.
+
+```sh
+cargo run --release --locked -- --bots 127.0.0.1:3491 --round-seconds 4
+```
+
+```sh
+python3 scripts/compare_bot_protocol.py --reference 3490 --candidate 3491
+```
+
+The probe checks v8 and v9 handshakes, player positions, an energy poll followed by a launch, completed trace delivery to both bots, round rollover, and disconnects. It checks each server independently. The launch direction and trace measurements depend on each arena's geometry.
