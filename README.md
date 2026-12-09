@@ -18,7 +18,7 @@ cargo run --release --locked -- --round-seconds 60 --end-card-seconds 20
 
 Use `--bot-view-only` to disable the full live endpoint. The **Last round** button plays a full recording as soon as the round ends. The server keeps the latest recording in memory. Set `--bots` and `--web` to the addresses the host should listen on. Both default to loopback. Run with `--help` for the available settings.
 
-The server supports the legacy v8 and v9 handshakes and gameplay messages used by the target bots. Remote connections have a 512-byte input budget that refills by one byte every three network ticks. The dimensions, wire coordinates and shot angle convention match those clients. Probes start at 20 energy and refill 2 per second up to 200.01, including during the end card. Gravity, collisions and scoring follow the NeumannWars rules. The simulation owns the 60 Hz round clock and sends snapshots to browsers over HTTP server-sent events. A short stall can trigger up to five ticks of catch-up. A longer backlog is discarded.
+The server supports the legacy v8 and v9 handshakes and gameplay messages used by the target bots. Remote connections have a 512-byte input budget that refills by one byte every three network ticks. The dimensions, wire coordinates and shot angle convention match those clients. Shots can travel up to 500 units beyond the visible board, and traces can contain up to 2,000 points. Probes start at 20 energy and refill 2 per second up to 200.01, including during the end card. Gravity, collisions and scoring follow the NeumannWars rules. The simulation owns the 60 Hz round clock and sends snapshots to browsers over HTTP server-sent events. A short stall can trigger up to five ticks of catch-up. A longer backlog is discarded.
 
 ## Host an arena
 

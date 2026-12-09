@@ -13,7 +13,8 @@ const START_ENERGY: f64 = 20.0;
 const ENERGY_REFILL_PER_TICK: f64 = 2.0 / TICKS_PER_SECOND as f64;
 const ENERGY_CAP: f64 = 200.01;
 const MAX_SHOTS_PER_PLAYER: usize = 12;
-const MAX_PATH: usize = 450;
+const MAX_PATH: usize = 2_000;
+const FLIGHT_MARGIN: f32 = 500.0;
 const MAX_VISIBLE_TRACES: usize = 36;
 const WELL_RADIUS: f32 = 28.0;
 const PROBE_RADIUS: f32 = 4.0;
@@ -229,8 +230,8 @@ impl Arena {
                 shot.trace.points.push(end);
                 if contact.is_none()
                     && shot.trace.points.len() < MAX_PATH
-                    && (0.0..=SIZE[0]).contains(&next[0])
-                    && (0.0..=SIZE[1]).contains(&next[1])
+                    && (-FLIGHT_MARGIN..=SIZE[0] + FLIGHT_MARGIN).contains(&next[0])
+                    && (-FLIGHT_MARGIN..=SIZE[1] + FLIGHT_MARGIN).contains(&next[1])
                 {
                     return true;
                 }
@@ -361,6 +362,36 @@ fn berth(id: u32, round: u64, radius: f32) -> [f32; 2] {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_long_flight_records_the_full_legacy_trace_budget() {
+        let mut arena = Arena::new(NonZeroU16::new(60).unwrap(), 7);
+        arena.add_player(0);
+        // Keep a shot in equilibrium between equal wells to exercise the trace limit.
+        arena.wells = [800.0, 1000.0].map(|x| Well {
+            position: [x, 500.0],
+            radius: WELL_RADIUS,
+        });
+        arena.shots.push(Shot {
+            trace: Trace {
+                owner: 0,
+                angle: 0.0,
+                speed: 0.0,
+                points: vec![[900.0, 500.0]],
+            },
+            velocity: [0.0, 0.0],
+        });
+
+        for tick in 1..1999 {
+            assert!(arena.step().is_empty(), "flight ended early on tick {tick}");
+        }
+        let updates = arena.step();
+        let [Update::Finished(trace)] = updates.as_slice() else {
+            panic!("shot should finish on the 2,000th trace point");
+        };
+        assert_eq!(trace.points.len(), 2000);
+        assert!(arena.in_flight().next().is_none());
+    }
 
     #[test]
     fn rounded_wire_endpoint_stays_inside_the_hit_radius() {

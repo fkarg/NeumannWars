@@ -146,3 +146,33 @@ fn refilling_stops_at_the_legacy_energy_cap() {
     arena.step();
     assert_eq!(arena.player(0).unwrap().energy, 200.01);
 }
+
+#[test]
+fn a_shot_can_leave_the_visible_board_before_reaching_the_flight_boundary() {
+    let mut arena = Arena::new(NonZeroU16::new(30).unwrap(), 7);
+    arena.add_player(0);
+    let probe = arena.player(0).unwrap();
+    probe.position = [2.0, 100.0];
+    probe.speed = 20.0;
+    arena.queue_aim(0, 180.0);
+
+    let updates = arena.step();
+    assert!(matches!(
+        updates.as_slice(),
+        [Update::Launched { player: 0, .. }]
+    ));
+    let trace = arena.in_flight().next().unwrap();
+    assert!(trace.points.last().unwrap()[0] < 0.0);
+
+    let finished = (0..60)
+        .find_map(|_| {
+            arena.step().into_iter().find_map(|update| match update {
+                Update::Finished(trace) => Some(trace),
+                _ => None,
+            })
+        })
+        .expect("shot should finish once it leaves the flight boundary");
+    let last = finished.points.last().unwrap()[0];
+    assert!(last < -500.0);
+    assert!(finished.points[finished.points.len() - 2][0] >= -500.0);
+}

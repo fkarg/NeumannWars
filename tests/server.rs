@@ -36,7 +36,7 @@ async fn v8_and_v9_clients_receive_shots_and_a_new_round_over_tcp() {
     let server = tokio::spawn(server::run(
         listener,
         Spectators::new(true),
-        NonZeroU16::MIN,
+        NonZeroU16::new(2).unwrap(),
         0,
     ));
     timeout(Duration::from_secs(5), async {
