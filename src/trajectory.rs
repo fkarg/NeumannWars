@@ -61,3 +61,36 @@ fn acceleration(position: [f64; 2], wells: &[Well; 2]) -> [f64; 2] {
     }
     field
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn verlet_substep_matches_newtonwars_with_the_same_forces() {
+        // NewtonWars stepIntegrate used 25 substeps per tick for this fixture.
+        // Seed the initial acceleration directly. The endpoint is the midpoint
+        // of equal wells, where both gravity formulas produce exactly zero.
+        let wells = [56.0, 72.0].map(|x| Well {
+            position: [x, 128.0],
+            radius: 1.0,
+        });
+        let mut motion = Motion {
+            position: [63.0, 128.0],
+            velocity: [f64::from_bits(0x4038_ff5c_28f5_c28f), 0.0],
+            acceleration: [0.125, 0.0],
+        };
+
+        motion.advance(&wells);
+
+        assert_eq!(
+            motion.position.map(f64::to_bits),
+            [64.0, 128.0].map(f64::to_bits)
+        );
+        assert_eq!(
+            motion.velocity.map(f64::to_bits),
+            [25.0, 0.0].map(f64::to_bits)
+        );
+        assert_eq!(motion.acceleration.map(f64::to_bits), [0, 0]);
+    }
+}
