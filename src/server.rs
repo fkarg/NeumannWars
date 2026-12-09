@@ -15,7 +15,7 @@ use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::{TcpListener, TcpStream},
     sync::mpsc,
-    time::{Instant, MissedTickBehavior, interval, sleep, timeout},
+    time::{Instant, sleep, sleep_until, timeout},
 };
 
 use crate::{
@@ -25,6 +25,9 @@ use crate::{
     spectator::{Frame, Spectators},
 };
 
+const TICK_PERIOD: Duration = Duration::from_micros(1_000_000 / TICKS_PER_SECOND as u64);
+const MAX_CATCH_UP_TICKS: u32 = 5;
+
 const OUTPUT_LIMIT: usize = 256;
 const MAX_LINE_BYTES: usize = 126;
 const WRITE_TIMEOUT: Duration = Duration::from_secs(2);
@@ -33,6 +36,30 @@ const IDLE_TIMEOUT: Duration = Duration::from_secs(300);
 const REMOTE_BURST: usize = 512;
 const REMOTE_TICKS_PER_BYTE: u64 = 3;
 const WELCOME: &[u8] = b"\r\nNeumannWars. Use b 8 or b 9 for bot mode.\r\n> ";
+
+struct TickSchedule {
+    next: Instant,
+}
+
+impl TickSchedule {
+    fn new(start: Instant) -> Self {
+        Self { next: start }
+    }
+
+    fn take_due(&mut self, now: Instant) -> u32 {
+        if now < self.next {
+            return 0;
+        }
+        let late_ticks = (now - self.next).as_micros() / TICK_PERIOD.as_micros();
+        if late_ticks >= u128::from(MAX_CATCH_UP_TICKS) {
+            self.next = now + TICK_PERIOD;
+            return 1;
+        }
+        let due = late_ticks as u32 + 1;
+        self.next += TICK_PERIOD * due;
+        due
+    }
+}
 
 struct RemoteBudget {
     available: usize,
@@ -167,47 +194,48 @@ pub async fn run(
     let (send, mut input) = mpsc::channel(256);
     let mut generation = 0;
     let network_ticks = Arc::new(AtomicU64::new(0));
-    let mut ticks = interval(Duration::from_secs_f64(1.0 / f64::from(TICKS_PER_SECOND)));
-    ticks.set_missed_tick_behavior(MissedTickBehavior::Delay);
+    let mut ticks = TickSchedule::new(Instant::now());
     publish(&arena, &spectators)?;
 
     loop {
         tokio::select! {
-            _ = ticks.tick() => {
-                // Count ticks the server actually runs, across all rounds.
-                network_ticks.fetch_add(1, Ordering::Relaxed);
-                // A fixed bound protects the simulation under continuous input.
-                for _ in 0..256 {
-                    let Ok(message) = input.try_recv() else { break };
-                    let (id, received_generation) = match &message {
-                        Input::Line(id, generation, _) | Input::Closed(id, generation) => (*id, *generation),
-                    };
-                    if !links.get(&id).is_some_and(|link| link.generation == received_generation && !link.failed) {
-                        continue;
+            _ = sleep_until(ticks.next) => {
+                for _ in 0..ticks.take_due(Instant::now()) {
+                    // Count ticks the server actually runs, across all rounds.
+                    network_ticks.fetch_add(1, Ordering::Relaxed);
+                    // A fixed bound protects the simulation under continuous input.
+                    for _ in 0..256 {
+                        let Ok(message) = input.try_recv() else { break };
+                        let (id, received_generation) = match &message {
+                            Input::Line(id, generation, _) | Input::Closed(id, generation) => (*id, *generation),
+                        };
+                        if !links.get(&id).is_some_and(|link| link.generation == received_generation && !link.failed) {
+                            continue;
+                        }
+                        match message {
+                            Input::Closed(..) => leave(&mut arena, &mut links, id),
+                            Input::Line(_, _, line) => process_line(&mut arena, &mut links, id, &line),
+                        }
                     }
-                    match message {
-                        Input::Closed(..) => leave(&mut arena, &mut links, id),
-                        Input::Line(_, _, line) => process_line(&mut arena, &mut links, id, &line),
+                    let failed: Vec<_> = links.iter().filter_map(|(&id, link)| link.failed.then_some(id)).collect();
+                    for id in failed {
+                        leave(&mut arena, &mut links, id);
                     }
-                }
-                let failed: Vec<_> = links.iter().filter_map(|(&id, link)| link.failed.then_some(id)).collect();
-                for id in failed {
-                    leave(&mut arena, &mut links, id);
-                }
-                let updates = arena.step();
-                for update in updates {
-                    match update {
-                        Update::Launched { player, angle, speed } => broadcast(&mut links, &Event::Launch(player, angle, speed)),
-                        Update::Finished(trace) => broadcast(&mut links, &Event::Trace(trace.owner, trace.angle, trace.speed, &trace.points)),
-                        Update::NewRound => {
-                            for player in arena.players() {
-                                broadcast(&mut links, &Event::Position(player.id, player.position));
+                    let updates = arena.step();
+                    for update in updates {
+                        match update {
+                            Update::Launched { player, angle, speed } => broadcast(&mut links, &Event::Launch(player, angle, speed)),
+                            Update::Finished(trace) => broadcast(&mut links, &Event::Trace(trace.owner, trace.angle, trace.speed, &trace.points)),
+                            Update::NewRound => {
+                                for player in arena.players() {
+                                    broadcast(&mut links, &Event::Position(player.id, player.position));
+                                }
                             }
                         }
                     }
-                }
-                if arena.tick.is_multiple_of(6) {
-                    publish(&arena, &spectators)?;
+                    if arena.tick.is_multiple_of(6) {
+                        publish(&arena, &spectators)?;
+                    }
                 }
             }
             accepted = listener.accept() => {
@@ -350,6 +378,30 @@ async fn connection(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn short_stalls_catch_up_without_moving_the_next_deadline() {
+        let start = Instant::now();
+        let mut schedule = TickSchedule::new(start);
+        assert_eq!(schedule.take_due(start), 1);
+        let after_stall = start + TICK_PERIOD * 5 + Duration::from_millis(2);
+        assert_eq!(schedule.take_due(after_stall), 5);
+        assert_eq!(schedule.next, start + TICK_PERIOD * 6);
+        assert_eq!(schedule.take_due(after_stall), 0);
+    }
+
+    #[test]
+    fn a_backlog_longer_than_five_ticks_resets_the_deadline() {
+        let start = Instant::now();
+        let mut schedule = TickSchedule::new(start);
+        assert_eq!(schedule.take_due(start), 1);
+
+        let after_stall = start + TICK_PERIOD * 6 + Duration::from_millis(2);
+        assert_eq!(schedule.take_due(after_stall), 1);
+        assert_eq!(schedule.next, after_stall + TICK_PERIOD);
+        assert_eq!(schedule.take_due(after_stall), 0);
+        assert_eq!(schedule.take_due(after_stall + TICK_PERIOD), 1);
+    }
 
     #[test]
     fn remote_budget_refills_on_every_third_shared_tick_up_to_a_burst() {
