@@ -178,21 +178,18 @@ impl Arena {
 
     pub(crate) fn step_with_round_end(&mut self, final_state: impl FnOnce(&Self)) -> Vec<Update> {
         let mut updates = Vec::new();
-        let playing = self.clock.phase() == Phase::Playing;
-        if playing {
-            let pending: Vec<_> = self
-                .players
-                .values()
-                .filter_map(|player| player.pending_aim.map(|angle| (player.id, angle)))
-                .collect();
-            for (player, angle) in pending {
-                if let Some(speed) = self.fire(player, angle) {
-                    updates.push(Update::Launched {
-                        player,
-                        angle,
-                        speed,
-                    });
-                }
+        let pending: Vec<_> = self
+            .players
+            .values()
+            .filter_map(|player| player.pending_aim.map(|angle| (player.id, angle)))
+            .collect();
+        for (player, angle) in pending {
+            if let Some(speed) = self.fire(player, angle) {
+                updates.push(Update::Launched {
+                    player,
+                    angle,
+                    speed,
+                });
             }
         }
 
@@ -201,7 +198,7 @@ impl Arena {
             player.energy = (player.energy + ENERGY_REFILL_PER_TICK).min(ENERGY_CAP);
         }
 
-        if playing {
+        if self.clock.phase() == Phase::Playing {
             let wells = self.wells();
             let round = self.clock.round();
             self.shots.retain_mut(|shot| {

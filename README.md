@@ -10,7 +10,7 @@ cargo run --release --locked
 
 Connect bots to `127.0.0.1:3490` and open <http://127.0.0.1:8080/> to watch. The full view shows the wells and active shots. Bot view shows player positions and completed trajectories. Full live viewing is an honor system. Keep the projector view away from bots that are playing.
 
-The default round lasts 300 seconds and the end card lasts 7 seconds. For a short arena with the longer end card, run:
+The default round lasts 300 seconds and the end card lasts 7 seconds. Bots can launch shots and spend energy during the end card. Flight pauses and the next round clears outstanding shots. For a short arena with the longer end card, run:
 
 ```sh
 cargo run --release --locked -- --round-seconds 60 --end-card-seconds 20

@@ -146,6 +146,35 @@ fn energy_refills_at_the_legacy_rate_during_play_and_the_end_card() {
 }
 
 #[test]
+fn an_end_card_launch_spends_energy_but_never_advances() {
+    let mut arena = Arena::new(NonZeroU16::MIN, 1);
+    arena.add_player(0);
+    for _ in 0..60 {
+        arena.step();
+    }
+    assert_eq!(arena.clock.phase(), Phase::EndCard);
+    let origin = arena.player(0).unwrap().position;
+
+    arena.queue_aim(0, 0.0);
+    assert!(matches!(
+        arena.step().as_slice(),
+        [Update::Launched {
+            player: 0,
+            angle: 0.0,
+            speed: 10.0
+        }]
+    ));
+    assert!((arena.player(0).unwrap().energy - (12.0 + 1.0 / 30.0)).abs() < 1e-10);
+    for _ in 0..58 {
+        assert!(arena.step().is_empty());
+    }
+    assert_eq!(arena.in_flight().next().unwrap().points, [origin]);
+    assert!(matches!(arena.step().as_slice(), [Update::NewRound]));
+    assert_eq!(arena.in_flight().count(), 0);
+    assert!(arena.step().is_empty());
+}
+
+#[test]
 fn refilling_stops_at_the_legacy_energy_cap() {
     let mut arena = Arena::new(NonZeroU16::MIN, 7);
     arena.add_player(0);
