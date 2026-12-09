@@ -23,6 +23,7 @@ const FLIGHT_MARGIN: f32 = 500.0;
 const MAX_VISIBLE_TRACES: usize = 36;
 const WELL_RADIUS: f32 = 28.0;
 const PROBE_RADIUS: f32 = 4.0;
+const LAUNCH_CLEARANCE: f64 = 5.0;
 const INNER_BERTH: f32 = 0.30;
 const OUTER_BERTH: f32 = 0.40;
 
@@ -52,6 +53,7 @@ struct Shot {
     trace: Trace,
     motion: Motion,
     slot: usize,
+    cleared_launcher: bool,
 }
 
 pub enum Update {
@@ -153,6 +155,7 @@ impl Arena {
         player.pending_aim = None;
         self.shots.push(Shot {
             slot,
+            cleared_launcher: false,
             trace: Trace {
                 owner: id,
                 angle,
@@ -213,7 +216,7 @@ impl Arena {
                         .chain(
                             self.players
                                 .values()
-                                .filter(|target| target.id != owner)
+                                .filter(|target| target.id != owner || shot.cleared_launcher)
                                 .map(|target| (target.position, PROBE_RADIUS, Some(target.id))),
                         );
                     let contact = contacts
@@ -233,6 +236,11 @@ impl Arena {
                     }) {
                         terminal_point = Some(next.map(|coordinate| coordinate as f32));
                         break;
+                    }
+                    if !shot.cleared_launcher {
+                        let [x, y] = shot.trace.points[0].map(f64::from);
+                        let distance_squared = (next[0] - x).powi(2) + (next[1] - y).powi(2);
+                        shot.cleared_launcher = distance_squared > LAUNCH_CLEARANCE.powi(2);
                     }
                 }
                 shot.trace.points.push(
@@ -254,7 +262,9 @@ impl Arena {
                 self.traces.push_back(trace.clone());
                 updates.push(Update::Finished(trace));
                 if let Some(id) = hit_player {
-                    self.players.get_mut(&owner).unwrap().score += 1;
+                    if owner != id {
+                        self.players.get_mut(&owner).unwrap().score += 1;
+                    }
                     let target = self.players.get_mut(&id).unwrap();
                     let outer = berth(id, round, OUTER_BERTH);
                     target.position = if target.position == outer {
@@ -380,6 +390,7 @@ mod tests {
         });
         arena.shots.push(Shot {
             slot: 0,
+            cleared_launcher: false,
             trace: Trace {
                 owner: 0,
                 angle: 0.0,
@@ -472,6 +483,44 @@ mod tests {
         let [x, y] = trace.points[1].map(f64::from);
         assert!(x < 872.0);
         assert!((x - f64::from(target[0])).hypot(y - f64::from(target[1])) <= 4.0);
+    }
+
+    #[test]
+    fn a_returning_shot_can_hit_its_owner_after_clearing_the_launcher() {
+        let mut arena = Arena::new(NonZeroU16::MIN, 7);
+        arena.wells = [[960.0, 500.0], [1600.0, 1000.0]].map(|position| Well {
+            position,
+            radius: WELL_RADIUS,
+        });
+        arena.add_player(0);
+        let shooter = arena.player(0).unwrap();
+        shooter.position = [910.0, 500.0];
+        shooter.speed = 12.0;
+        arena.queue_aim(0, 180.0);
+
+        assert!(matches!(
+            arena.step().as_slice(),
+            [Update::Launched { player: 0, .. }]
+        ));
+        let impact = (0..20)
+            .map(|_| arena.step())
+            .find(|updates| !updates.is_empty())
+            .expect("the shot should finish during play");
+        let [
+            Update::Finished(trace),
+            Update::Repositioned {
+                player: 0,
+                position,
+            },
+        ] = impact.as_slice()
+        else {
+            panic!("the returning shot should move its owner");
+        };
+        let [x, y] = trace.points.last().unwrap().map(f64::from);
+        assert!((x - 910.0).hypot(y - 500.0) <= 4.0);
+        assert_ne!(*position, [910.0, 500.0]);
+        assert_eq!(arena.player(0).unwrap().score, 0);
+        assert_eq!(arena.player(0).unwrap().energy, 20.0);
     }
 
     #[test]
