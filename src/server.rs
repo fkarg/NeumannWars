@@ -175,17 +175,20 @@ pub async fn run(
                 let send = send.clone();
                 let network_ticks = Arc::clone(&network_ticks);
                 tokio::spawn(async move {
-                    let local = matches!(
-                        peer.ip().to_canonical(),
-                        IpAddr::V4(Ipv4Addr::LOCALHOST) | IpAddr::V6(Ipv6Addr::LOCALHOST)
-                    );
-                    let remote_ticks = (!local).then_some(network_ticks.as_ref());
+                    let remote_ticks = (!is_local_peer(peer.ip())).then_some(network_ticks.as_ref());
                     let _ = connection(socket, id, generation, remote_ticks, &send, rx).await;
                     let _ = send.send(Input::Closed(id, generation)).await;
                 });
             }
         }
     }
+}
+
+fn is_local_peer(ip: IpAddr) -> bool {
+    matches!(
+        ip.to_canonical(),
+        IpAddr::V4(Ipv4Addr::LOCALHOST) | IpAddr::V6(Ipv6Addr::LOCALHOST)
+    )
 }
 
 fn broadcast_update(arena: &Arena, links: &mut BTreeMap<u32, Link>, update: Update) {
@@ -329,6 +332,21 @@ async fn connection(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_legacy_localhost_addresses_are_unmetered() {
+        for (address, local) in [
+            ("127.0.0.1", true),
+            ("::ffff:127.0.0.1", true),
+            ("::1", true),
+            ("127.0.0.2", false),
+            ("::ffff:127.0.0.2", false),
+            ("192.0.2.1", false),
+            ("2001:db8::1", false),
+        ] {
+            assert_eq!(is_local_peer(address.parse().unwrap()), local, "{address}");
+        }
+    }
 
     #[test]
     fn short_stalls_catch_up_without_moving_the_next_deadline() {
