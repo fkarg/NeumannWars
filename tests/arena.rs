@@ -83,3 +83,36 @@ fn two_shots_in_one_tick_cannot_both_score_at_the_targets_old_berth() {
     assert_eq!(arena.player(2).unwrap().score, 0);
     assert_eq!(arena.in_flight().next().unwrap().owner, 2);
 }
+
+#[test]
+fn the_same_shot_sees_the_same_gravity_later_in_the_round() {
+    // Bots reuse observations across shots until the next round starts.
+    let mut arena = Arena::new(NonZeroU16::new(30).unwrap(), 7);
+    arena.add_player(0);
+    let initial_wells = arena.wells().map(|well| well.position);
+    let [x, y] = initial_wells[0];
+    let probe = arena.player(0).unwrap();
+    probe.position = [x, y + 100.0];
+    probe.speed = 12.0;
+    probe.energy = 100.0;
+
+    let fire_and_collect = |arena: &mut Arena| {
+        arena.queue_aim(0, 90.0);
+        (0..500)
+            .find_map(|_| {
+                arena.step().into_iter().find_map(|item| match item {
+                    Update::Finished(trace) => Some(trace.points),
+                    _ => None,
+                })
+            })
+            .expect("the shot should finish during play")
+    };
+
+    let first = fire_and_collect(&mut arena);
+    for _ in 0..120 {
+        arena.step();
+    }
+    let second = fire_and_collect(&mut arena);
+    assert_eq!(first, second);
+    assert_eq!(arena.wells().map(|well| well.position), initial_wells);
+}

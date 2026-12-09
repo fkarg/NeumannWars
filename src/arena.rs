@@ -59,7 +59,7 @@ pub enum Update {
 pub struct Arena {
     pub clock: RoundClock,
     pub tick: u64,
-    well_phase: f32,
+    wells: [Well; 2],
     players: BTreeMap<u32, Player>,
     shots: Vec<Shot>,
     traces: VecDeque<Trace>,
@@ -70,7 +70,7 @@ impl Arena {
         Self {
             clock: RoundClock::new(play_seconds, end_card_seconds),
             tick: 0,
-            well_phase: rand::random_range(0.0..std::f32::consts::TAU),
+            wells: generate_wells(),
             players: BTreeMap::new(),
             shots: Vec::new(),
             traces: VecDeque::new(),
@@ -119,14 +119,7 @@ impl Arena {
     }
 
     pub fn wells(&self) -> [Well; 2] {
-        let phase = self.tick as f32 * 0.003 + self.well_phase;
-        [phase, phase + std::f32::consts::PI].map(|phase| Well {
-            position: [
-                SIZE[0] * 0.5 + phase.cos() * 360.0,
-                SIZE[1] * 0.5 + phase.sin() * 210.0,
-            ],
-            radius: WELL_RADIUS,
-        })
+        self.wells
     }
 
     /// Hold the last requested aim until a playing tick can launch it.
@@ -263,7 +256,7 @@ impl Arena {
         self.clock.step();
         if self.clock.round() != round {
             self.tick = 0;
-            self.well_phase = rand::random_range(0.0..std::f32::consts::TAU);
+            self.wells = generate_wells();
             self.shots.clear();
             self.traces.clear();
             for player in self.players.values_mut() {
@@ -278,6 +271,17 @@ impl Arena {
         }
         updates
     }
+}
+
+fn generate_wells() -> [Well; 2] {
+    let phase = rand::random_range(0.0..std::f32::consts::TAU);
+    [phase, phase + std::f32::consts::PI].map(|phase| Well {
+        position: [
+            SIZE[0] * 0.5 + phase.cos() * 360.0,
+            SIZE[1] * 0.5 + phase.sin() * 210.0,
+        ],
+        radius: WELL_RADIUS,
+    })
 }
 
 /// Earliest intersection of a traveled segment with a circular target.
