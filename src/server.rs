@@ -253,7 +253,7 @@ fn process_line(arena: &mut Arena, links: &mut BTreeMap<u32, Link>, id: u32, lin
                 link.event(&Event::Position(player.id, player.position));
             }
         }
-        Some(Command::Velocity(speed)) => arena.player(id).unwrap().speed = speed.clamp(1.0, 50.0),
+        Some(Command::Velocity(speed)) => arena.player(id).unwrap().speed = speed.clamp(0.0, 50.0),
         Some(Command::Aim(angle)) => {
             let angle = if link.version == 0 {
                 90.0 - angle

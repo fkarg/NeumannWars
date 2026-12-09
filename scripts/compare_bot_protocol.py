@@ -78,7 +78,7 @@ def session(port):
         expect(start[:2] == (3, 0), "v8 should receive own initial position")
         x, y = start[2]
 
-        _, packets9 = connect("WireNine", 9)
+        v9, packets9 = connect("WireNine", 9)
         expect(
             packet(packets9) == (1, 1, ()),
             "v9 identity must arrive without game mode first",
@@ -138,6 +138,8 @@ def session(port):
         expect(
             packet(packets9) == (2, 0, ()), "remaining bot did not receive player leave"
         )
+        v9.sendall(b"v 0\n0\n")
+        expect(packet(packets9) == (5, 1, (0.0, 0.0)), "v9 should launch from rest")
         return {
             "checks": [
                 "v8 and v9 handshake and roster",
@@ -146,6 +148,7 @@ def session(port):
                 "same finished trace for both clients",
                 "round rollover",
                 "player leave",
+                "zero-speed launch",
             ],
             "observations": {
                 "angle": angle,

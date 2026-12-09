@@ -142,7 +142,7 @@ impl Arena {
     fn fire(&mut self, id: u32, angle: f64) -> Option<f64> {
         let player = self.players.get_mut(&id)?;
         let speed = player.speed;
-        if !(1.0..=50.0).contains(&speed) || player.energy < speed {
+        if !(0.0..=50.0).contains(&speed) || player.energy < speed {
             return None;
         }
         let slot = player.next_shot_slot;

@@ -173,6 +173,46 @@ async fn a_command_batch_reports_energy_before_launching_its_last_aim() {
 }
 
 #[tokio::test]
+async fn v9_can_launch_a_probe_from_rest_without_spending_energy() {
+    // Gravitoast sends this launch to observe the local gravity field.
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let task = tokio::spawn(server::run(
+        listener,
+        Spectators::new(false),
+        NonZeroU16::new(30).unwrap(),
+        7,
+    ));
+    timeout(Duration::from_secs(3), async {
+        let mut socket = TcpStream::connect(address).await?;
+        prompt(&mut socket).await?;
+        socket.write_all(b"b 9\n").await?;
+        assert_eq!(socket.read_u32_le().await?, 1);
+        assert_eq!(socket.read_u32_le().await?, 0);
+        positions(&mut socket, 1).await?;
+
+        socket.write_all(b"v 0\n0\nu\n").await?;
+        assert_eq!(socket.read_u32_le().await?, 8);
+        assert_eq!(socket.read_u32_le().await?, 0);
+        let before = socket.read_f64_le().await?;
+        assert_eq!(socket.read_u32_le().await?, 5);
+        assert_eq!(socket.read_u32_le().await?, 0);
+        assert_eq!(socket.read_f64_le().await?, 0.0);
+        assert_eq!(socket.read_f64_le().await?, 0.0);
+
+        socket.write_all(b"u\n").await?;
+        assert_eq!(socket.read_u32_le().await?, 8);
+        assert_eq!(socket.read_u32_le().await?, 0);
+        assert!(socket.read_f64_le().await? >= before);
+        Ok::<(), io::Error>(())
+    })
+    .await
+    .unwrap()
+    .unwrap();
+    task.abort();
+}
+
+#[tokio::test]
 async fn a_round_without_an_end_card_replays_its_last_playing_tick() {
     use axum::{
         body::Body,
