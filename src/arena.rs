@@ -5,7 +5,12 @@ use std::{
 
 use serde::Serialize;
 
-use crate::round_clock::{Phase, RoundClock, TICKS_PER_SECOND};
+use crate::{
+    round_clock::{Phase, RoundClock, TICKS_PER_SECOND},
+    trajectory::{Motion, SUBSTEPS_PER_TICK},
+};
+
+pub use crate::trajectory::Well;
 
 pub const SIZE: [f32; 2] = [1885.6, 1060.7];
 pub const CAPACITY: u32 = 12;
@@ -45,14 +50,8 @@ pub struct Trace {
 
 struct Shot {
     trace: Trace,
-    velocity: [f32; 2],
+    motion: Motion,
     slot: usize,
-}
-
-#[derive(Clone, Copy, Serialize)]
-pub struct Well {
-    pub position: [f32; 2],
-    pub radius: f32,
 }
 
 pub enum Update {
@@ -160,10 +159,11 @@ impl Arena {
                 speed,
                 points: vec![player.position],
             },
-            velocity: [
-                (heading.cos() * speed) as f32,
-                (-heading.sin() * speed) as f32,
-            ],
+            motion: Motion::new(
+                player.position,
+                [heading.cos() * speed, -heading.sin() * speed],
+                &self.wells,
+            ),
         });
         Some(speed)
     }
@@ -202,39 +202,45 @@ impl Arena {
             let round = self.clock.round();
             self.shots.retain_mut(|shot| {
                 let owner = shot.trace.owner;
-                let [x, y] = *shot.trace.points.last().unwrap();
-                for well in wells {
-                    let dx = well.position[0] - x;
-                    let dy = well.position[1] - y;
-                    let gravity = 22_000.0 / (dx * dx + dy * dy + 400.0).powf(1.5);
-                    shot.velocity[0] += dx * gravity;
-                    shot.velocity[1] += dy * gravity;
+                let mut hit_player = None;
+                let mut terminal_point = None;
+                for _ in 0..SUBSTEPS_PER_TICK {
+                    let start = shot.motion.position();
+                    let next = shot.motion.advance(&wells);
+                    let contacts = wells
+                        .iter()
+                        .map(|well| (well.position, well.radius, None))
+                        .chain(
+                            self.players
+                                .values()
+                                .filter(|target| target.id != owner)
+                                .map(|target| (target.position, PROBE_RADIUS, Some(target.id))),
+                        );
+                    let contact = contacts
+                        .filter_map(|(center, radius, target)| {
+                            contact_time(start, next, center, radius)
+                                .map(|t| (t, center, radius, target))
+                        })
+                        .min_by(|a, b| a.0.total_cmp(&b.0));
+                    if let Some((t, center, radius, target)) = contact {
+                        hit_player = target;
+                        terminal_point = Some(contact_point(start, next, center, radius, t));
+                        break;
+                    }
+                    if next.iter().zip(SIZE).any(|(&coordinate, side)| {
+                        !(-f64::from(FLIGHT_MARGIN)..=f64::from(side) + f64::from(FLIGHT_MARGIN))
+                            .contains(&coordinate)
+                    }) {
+                        terminal_point = Some(next.map(|coordinate| coordinate as f32));
+                        break;
+                    }
                 }
-                let next = [x + shot.velocity[0], y + shot.velocity[1]];
-                let contacts = wells
-                    .iter()
-                    .map(|well| (well.position, well.radius, None))
-                    .chain(
-                        self.players
-                            .values()
-                            .filter(|target| target.id != owner)
-                            .map(|target| (target.position, PROBE_RADIUS, Some(target.id))),
-                    );
-                let contact = contacts
-                    .filter_map(|(center, radius, target)| {
-                        contact_time([x, y], next, center, radius)
-                            .map(|t| (t, center, radius, target))
-                    })
-                    .min_by(|a, b| a.0.total_cmp(&b.0));
-                let end = contact.map_or(next, |(t, center, radius, _)| {
-                    contact_point([x, y], next, center, radius, t)
-                });
-                shot.trace.points.push(end);
-                if contact.is_none()
-                    && shot.trace.points.len() < MAX_PATH
-                    && (-FLIGHT_MARGIN..=SIZE[0] + FLIGHT_MARGIN).contains(&next[0])
-                    && (-FLIGHT_MARGIN..=SIZE[1] + FLIGHT_MARGIN).contains(&next[1])
-                {
+                shot.trace.points.push(
+                    terminal_point.unwrap_or_else(|| {
+                        shot.motion.position().map(|coordinate| coordinate as f32)
+                    }),
+                );
+                if terminal_point.is_none() && shot.trace.points.len() < MAX_PATH {
                     return true;
                 }
 
@@ -247,7 +253,7 @@ impl Arena {
                 }
                 self.traces.push_back(trace.clone());
                 updates.push(Update::Finished(trace));
-                if let Some((_, _, _, Some(id))) = contact {
+                if let Some(id) = hit_player {
                     self.players.get_mut(&owner).unwrap().score += 1;
                     let target = self.players.get_mut(&id).unwrap();
                     let outer = berth(id, round, OUTER_BERTH);
@@ -303,9 +309,9 @@ fn generate_wells() -> [Well; 2] {
 }
 
 /// Earliest intersection of a traveled segment with a circular target.
-fn contact_time(start: [f32; 2], end: [f32; 2], center: [f32; 2], radius: f32) -> Option<f64> {
-    let [sx, sy] = start.map(f64::from);
-    let [ex, ey] = end.map(f64::from);
+fn contact_time(start: [f64; 2], end: [f64; 2], center: [f32; 2], radius: f32) -> Option<f64> {
+    let [sx, sy] = start;
+    let [ex, ey] = end;
     let [cx, cy] = center.map(f64::from);
     let radius = f64::from(radius);
     let [dx, dy] = [ex - sx, ey - sy];
@@ -325,16 +331,13 @@ fn contact_time(start: [f32; 2], end: [f32; 2], center: [f32; 2], radius: f32) -
 }
 
 fn contact_point(
-    start: [f32; 2],
-    end: [f32; 2],
+    start: [f64; 2],
+    end: [f64; 2],
     center: [f32; 2],
     radius: f32,
     t: f64,
 ) -> [f32; 2] {
-    let point = std::array::from_fn(|axis| {
-        let start = f64::from(start[axis]);
-        (start + (f64::from(end[axis]) - start) * t) as f32
-    });
+    let point = std::array::from_fn(|axis| (start[axis] + (end[axis] - start[axis]) * t) as f32);
     let dx = f64::from(point[0]) - f64::from(center[0]);
     let dy = f64::from(point[1]) - f64::from(center[1]);
     if dx.hypot(dy) <= f64::from(radius) {
@@ -383,7 +386,7 @@ mod tests {
                 speed: 0.0,
                 points: vec![[900.0, 500.0]],
             },
-            velocity: [0.0, 0.0],
+            motion: Motion::new([900.0, 500.0], [0.0, 0.0], &arena.wells),
         });
 
         for tick in 1..1999 {
@@ -398,17 +401,92 @@ mod tests {
     }
 
     #[test]
+    fn published_flight_matches_a_high_resolution_reference_near_wells() {
+        let mut arena = Arena::new(NonZeroU16::MIN, 7);
+        arena.wells = [[950.0, 565.0], [1100.0, 300.0]].map(|position| Well {
+            position,
+            radius: WELL_RADIUS,
+        });
+        arena.add_player(0);
+        let shooter = arena.player(0).unwrap();
+        shooter.position = [850.0, 500.0];
+        shooter.energy = 60.0;
+        shooter.speed = 22.0;
+        arena.queue_aim(0, 0.0);
+
+        for _ in 0..20 {
+            arena.step();
+        }
+
+        // Independent fourth-order Runge–Kutta reference at 1/1024 tick.
+        // Halving its resolution changed the listed positions by under 0.000001.
+        let points = &arena.in_flight().next().unwrap().points;
+        assert_eq!(points.len(), 21);
+        for (tick, expected) in [
+            (1, [872.758575, 500.405137]),
+            (5, [980.413006, 527.572869]),
+            (10, [1062.641422, 626.906628]),
+            (20, [1141.414489, 782.864189]),
+        ] {
+            let [x, y] = points[tick].map(f64::from);
+            let error = (x - expected[0]).hypot(y - expected[1]);
+            assert!(error < 0.02, "tick {tick}: trajectory error {error:.6}");
+        }
+        // The fixed 25-step solver also matches an independent implementation
+        // after rounding to the wire precision.
+        let [x, y] = points[20].map(f64::from);
+        assert!((x - 1141.420918).hypot(y - 782.858662) < 0.00015);
+    }
+
+    #[test]
+    fn curved_flight_hits_a_probe_that_the_tick_chord_would_miss() {
+        let mut arena = Arena::new(NonZeroU16::MIN, 7);
+        arena.wells = [[950.0, 565.0], [1100.0, 300.0]].map(|position| Well {
+            position,
+            radius: WELL_RADIUS,
+        });
+        arena.add_player(0);
+        arena.add_player(1);
+        let shooter = arena.player(0).unwrap();
+        shooter.position = [850.0, 500.0];
+        shooter.energy = 60.0;
+        shooter.speed = 22.0;
+        let target = [860.7984, 496.13837];
+        arena.player(1).unwrap().position = target;
+        // The chord is 4.053 units from the probe. The curved path comes within 3.947.
+        assert!(
+            contact_time([850.0, 500.0], [872.7586, 500.4055], target, PROBE_RADIUS,).is_none()
+        );
+
+        arena.queue_aim(0, 0.0);
+        let updates = arena.step();
+        let [
+            Update::Launched { .. },
+            Update::Finished(trace),
+            Update::Repositioned { player: 1, .. },
+        ] = updates.as_slice()
+        else {
+            panic!("the curved shot should hit during its first tick");
+        };
+        assert_eq!(trace.points.len(), 2);
+        let [x, y] = trace.points[1].map(f64::from);
+        assert!(x < 872.0);
+        assert!((x - f64::from(target[0])).hypot(y - f64::from(target[1])) <= 4.0);
+    }
+
+    #[test]
     fn rounded_wire_endpoint_stays_inside_the_hit_radius() {
-        let start = [1180.0, 1000.1];
-        let end = [1220.0, 1000.1];
+        let y = 1000.1_f32;
+        let start = [1180.0, f64::from(y)];
+        let end = [1220.0, f64::from(y)];
         let center = [1200.0, 1000.0];
         let time = contact_time(start, end, center, 4.0).unwrap();
         let rounded = (1180.0 + 40.0 * time) as f32;
-        let dy = f64::from(start[1]) - 1000.0;
+        let dy = start[1] - 1000.0;
         assert!((f64::from(rounded) - 1200.0).hypot(dy) > 4.0);
 
         let point = contact_point(start, end, center, 4.0, time);
-        assert_eq!(point, [rounded.next_up(), start[1].next_down()]);
+        assert_eq!(point, [rounded.next_up(), y.next_down()]);
         assert!((f64::from(point[0]) - 1200.0).hypot(f64::from(point[1]) - 1000.0) <= 4.0);
     }
 
