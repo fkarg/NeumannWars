@@ -164,6 +164,7 @@ pub async fn run(
                 let updates = arena.step();
                 for update in updates {
                     match update {
+                        Update::Launched { player, angle, speed } => broadcast(&mut links, &Event::Launch(player, angle, speed)),
                         Update::Finished(trace) => broadcast(&mut links, &Event::Trace(trace.owner, trace.angle, trace.speed, &trace.points)),
                         Update::NewRound => {
                             for player in arena.players() {
@@ -235,9 +236,7 @@ fn process_line(arena: &mut Arena, links: &mut BTreeMap<u32, Link>, id: u32, lin
             } else {
                 0.0
             };
-            if let Some(speed) = arena.fire(id, angle) {
-                broadcast(links, &Event::Launch(id, angle, speed));
-            }
+            arena.queue_aim(id, angle);
         }
         Some(Command::Energy) => {
             let energy = arena.player(id).unwrap().energy;

@@ -24,6 +24,8 @@ pub struct Player {
     pub score: u32,
     pub energy: f64,
     pub speed: f64,
+    #[serde(skip)]
+    pending_aim: Option<f64>,
 }
 
 #[derive(Clone, Serialize)]
@@ -47,6 +49,7 @@ pub struct Well {
 
 pub enum Update {
     NewRound,
+    Launched { player: u32, angle: f64, speed: f64 },
     Finished(Trace),
 }
 
@@ -89,6 +92,7 @@ impl Arena {
                 score: 0,
                 energy: START_ENERGY,
                 speed: 10.0,
+                pending_aim: None,
             },
         );
     }
@@ -122,12 +126,19 @@ impl Arena {
         })
     }
 
-    pub fn fire(&mut self, id: u32, angle: f64) -> Option<f64> {
+    /// Hold the last requested aim until a playing tick can launch it.
+    pub fn queue_aim(&mut self, id: u32, angle: f64) {
+        if angle.is_finite()
+            && let Some(player) = self.players.get_mut(&id)
+        {
+            player.pending_aim = Some(angle);
+        }
+    }
+
+    fn fire(&mut self, id: u32, angle: f64) -> Option<f64> {
         let player = self.players.get_mut(&id)?;
         let speed = player.speed;
-        if self.clock.phase() != Phase::Playing
-            || !angle.is_finite()
-            || !(1.0..=50.0).contains(&speed)
+        if !(1.0..=50.0).contains(&speed)
             || player.energy < speed
             || self
                 .shots
@@ -140,6 +151,7 @@ impl Arena {
         }
         let heading = angle.to_radians();
         player.energy -= speed;
+        player.pending_aim = None;
         self.shots.push(Shot {
             trace: Trace {
                 owner: id,
@@ -158,6 +170,21 @@ impl Arena {
     pub fn step(&mut self) -> Vec<Update> {
         let mut updates = Vec::new();
         if self.clock.phase() == Phase::Playing {
+            let pending: Vec<_> = self
+                .players
+                .values()
+                .filter_map(|player| player.pending_aim.map(|angle| (player.id, angle)))
+                .collect();
+            for (player, angle) in pending {
+                if let Some(speed) = self.fire(player, angle) {
+                    updates.push(Update::Launched {
+                        player,
+                        angle,
+                        speed,
+                    });
+                }
+            }
+
             let wells = self.wells();
             let finished = self.shots.extract_if(.., |shot| {
                 let owner = shot.trace.owner;
@@ -223,6 +250,7 @@ impl Arena {
                 player.position = spawn(player.id, self.clock.round());
                 player.score = 0;
                 player.energy = START_ENERGY;
+                player.pending_aim = None;
             }
             updates.push(Update::NewRound);
         } else {

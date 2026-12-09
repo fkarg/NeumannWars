@@ -154,3 +154,52 @@ async fn a_legacy_name_line_keeps_the_session_open() {
     .unwrap();
     task.abort();
 }
+
+#[tokio::test]
+async fn a_command_batch_reports_energy_before_launching_its_last_aim() {
+    // Bots use the energy response as the pre-launch balance for the tick.
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let task = tokio::spawn(server::run(
+        listener,
+        Spectators::new(false),
+        NonZeroU16::new(30).unwrap(),
+        7,
+    ));
+    timeout(Duration::from_secs(3), async {
+        let mut socket = TcpStream::connect(address).await?;
+        prompt(&mut socket).await?;
+        socket.write_all(b"b 9\n").await?;
+        assert_eq!(socket.read_u32_le().await?, 1);
+        assert_eq!(socket.read_u32_le().await?, 0);
+        positions(&mut socket, 1).await?;
+
+        socket.write_all(b"v 2\n45\n135\nu\n").await?;
+        assert_eq!(socket.read_u32_le().await?, 8);
+        assert_eq!(socket.read_u32_le().await?, 0);
+        let before = socket.read_f64_le().await?;
+        assert!(before >= 20.0);
+        assert_eq!(socket.read_u32_le().await?, 5);
+        assert_eq!(socket.read_u32_le().await?, 0);
+        assert_eq!(socket.read_f64_le().await?, 135.0);
+        assert_eq!(socket.read_f64_le().await?, 2.0);
+
+        socket.write_all(b"v 50\n90\nu\n").await?;
+        assert_eq!(socket.read_u32_le().await?, 8);
+        assert_eq!(socket.read_u32_le().await?, 0);
+        let after = socket.read_f64_le().await?;
+        assert!(after < 50.0);
+
+        // A paid shot may launch when velocity changes even without a new aim.
+        socket.write_all(b"v 3\n").await?;
+        assert_eq!(socket.read_u32_le().await?, 5);
+        assert_eq!(socket.read_u32_le().await?, 0);
+        assert_eq!(socket.read_f64_le().await?, 90.0);
+        assert_eq!(socket.read_f64_le().await?, 3.0);
+        Ok::<(), io::Error>(())
+    })
+    .await
+    .unwrap()
+    .unwrap();
+    task.abort();
+}
