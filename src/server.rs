@@ -1,4 +1,10 @@
-use std::{collections::BTreeMap, io, num::NonZeroU16, time::Duration};
+use std::{
+    collections::BTreeMap,
+    io,
+    net::{IpAddr, Ipv4Addr, Ipv6Addr},
+    num::NonZeroU16,
+    time::Duration,
+};
 
 use serde::Serialize;
 use tokio::{
@@ -16,7 +22,7 @@ use crate::{
 };
 
 const OUTPUT_LIMIT: usize = 256;
-const MAX_LINE_BYTES: usize = 128;
+const MAX_LINE_BYTES: usize = 126;
 const WRITE_TIMEOUT: Duration = Duration::from_secs(2);
 const STARTUP_TIMEOUT: Duration = Duration::from_secs(10);
 const IDLE_TIMEOUT: Duration = Duration::from_secs(300);
@@ -181,7 +187,11 @@ pub async fn run(
                 links.insert(id, Link { generation, version: 0, output: tx, failed: false });
                 let send = send.clone();
                 tokio::spawn(async move {
-                    let _ = connection(socket, id, generation, peer.ip().is_loopback(), &send, rx).await;
+                    let local = matches!(
+                        peer.ip().to_canonical(),
+                        IpAddr::V4(Ipv4Addr::LOCALHOST) | IpAddr::V6(Ipv6Addr::LOCALHOST)
+                    );
+                    let _ = connection(socket, id, generation, local, &send, rx).await;
                     let _ = send.send(Input::Closed(id, generation)).await;
                 });
             }
@@ -292,8 +302,9 @@ async fn connection(
                                 return Ok(());
                             }
                         }
-                        _ if line.len() == MAX_LINE_BYTES => return Ok(()),
-                        _ => line.push(byte),
+                        // Legacy clients retain a printable prefix of each line.
+                        b' '..=b'~' if line.len() < MAX_LINE_BYTES => line.push(byte),
+                        _ => {}
                     }
                 }
             }

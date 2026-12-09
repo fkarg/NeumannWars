@@ -92,3 +92,65 @@ async fn v8_and_v9_clients_receive_shots_and_a_new_round_over_tcp() {
     .unwrap();
     server.abort();
 }
+
+#[tokio::test]
+async fn ipv4_loopback_is_unmetered_on_a_dual_stack_listener() {
+    // Blank lines exceed the remote byte budget without enqueueing arena commands.
+    let listener = TcpListener::bind("[::]:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let probe_client = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+    // Assert that this really tests the IPv4-mapped accept case.
+    let probe = listener.accept().await.unwrap();
+    assert!(matches!(probe.1.ip(), std::net::IpAddr::V6(ip) if ip.to_ipv4_mapped().is_some()));
+    drop((probe_client, probe));
+
+    let task = tokio::spawn(server::run(
+        listener,
+        Spectators::new(false),
+        NonZeroU16::new(30).unwrap(),
+        7,
+    ));
+    timeout(Duration::from_secs(3), async {
+        let mut socket = TcpStream::connect(("127.0.0.1", port)).await?;
+        prompt(&mut socket).await?;
+        socket.write_all(&[b'\n'; 1024]).await?;
+        socket.write_all(b"b 9\n").await?;
+        assert_eq!(socket.read_u32_le().await?, 1);
+        assert_eq!(socket.read_u32_le().await?, 0);
+        Ok::<(), io::Error>(())
+    })
+    .await
+    .unwrap()
+    .unwrap();
+    task.abort();
+}
+
+#[tokio::test]
+async fn a_legacy_name_line_keeps_the_session_open() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let task = tokio::spawn(server::run(
+        listener,
+        Spectators::new(false),
+        NonZeroU16::new(30).unwrap(),
+        7,
+    ));
+    timeout(Duration::from_secs(3), async {
+        let mut socket = TcpStream::connect(address).await?;
+        prompt(&mut socket).await?;
+        let mut command = b"n Grace\x07 Hopper ".to_vec();
+        command.extend([b'X'; 200]);
+        command.push(b'\n');
+        socket.write_all(&command).await?;
+        prompt(&mut socket).await?;
+        socket.write_all(b"b \x018\n").await?;
+        assert_eq!(socket.read_u32_le().await?, 7);
+        assert_eq!(socket.read_u32_le().await?, 0);
+        assert_eq!(socket.read_u32_le().await?, 3);
+        Ok::<(), io::Error>(())
+    })
+    .await
+    .unwrap()
+    .unwrap();
+    task.abort();
+}
