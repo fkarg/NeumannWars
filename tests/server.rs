@@ -85,6 +85,13 @@ async fn v8_and_v9_clients_receive_shots_and_a_new_round_over_tcp() {
         let after = positions(&mut v9, 2).await?;
         assert_ne!(after[0], both[0]);
         assert_ne!(after[1], both[1]);
+
+        // A new round resets the speed set by the previous round's v command.
+        v8.write_all(b"90\n").await?;
+        assert_eq!(v9.read_u32_le().await?, 5);
+        assert_eq!(v9.read_u32_le().await?, 0);
+        assert_eq!(v9.read_f64_le().await?, 90.0);
+        assert_eq!(v9.read_f64_le().await?, 10.0);
         Ok::<(), io::Error>(())
     })
     .await

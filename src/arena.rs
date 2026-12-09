@@ -14,6 +14,7 @@ pub use crate::trajectory::Well;
 
 pub const SIZE: [f32; 2] = [1885.6, 1060.7];
 pub const CAPACITY: u32 = 12;
+const DEFAULT_LAUNCH_SPEED: f64 = 10.0;
 const START_ENERGY: f64 = 20.0;
 const ENERGY_REFILL_PER_TICK: f64 = 2.0 / TICKS_PER_SECOND as f64;
 const ENERGY_CAP: f64 = 200.01;
@@ -101,7 +102,7 @@ impl Arena {
                 position: berth(id, self.clock.round(), OUTER_BERTH),
                 score: 0,
                 energy: START_ENERGY,
-                speed: 10.0,
+                speed: DEFAULT_LAUNCH_SPEED,
                 pending_aim: None,
                 next_shot_slot: 0,
             },
@@ -298,6 +299,7 @@ impl Arena {
                 player.position = berth(player.id, self.clock.round(), OUTER_BERTH);
                 player.score = 0;
                 player.energy = START_ENERGY;
+                player.speed = DEFAULT_LAUNCH_SPEED;
                 player.pending_aim = None;
                 player.next_shot_slot = 0;
             }
