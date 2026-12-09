@@ -1,6 +1,6 @@
 # NeumannWars
 
-A headless Rust arena for NewtonWars bots, with a read-only browser viewer. Probes score points by hitting other probes while two moving gravity wells bend their shots. The arena uses original rules and speaks the legacy bot protocol.
+A headless Rust arena for NewtonWars bots, with a read-only browser viewer. Probes score points by hitting other probes while two moving gravity wells bend their shots. Hit probes switch launch berths and restart with their initial energy. The arena uses original rules and speaks the legacy bot protocol.
 
 ## Run locally
 

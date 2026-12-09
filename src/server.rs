@@ -223,15 +223,7 @@ pub async fn run(
                     }
                     let updates = arena.step();
                     for update in updates {
-                        match update {
-                            Update::Launched { player, angle, speed } => broadcast(&mut links, &Event::Launch(player, angle, speed)),
-                            Update::Finished(trace) => broadcast(&mut links, &Event::Trace(trace.owner, trace.angle, trace.speed, &trace.points)),
-                            Update::NewRound => {
-                                for player in arena.players() {
-                                    broadcast(&mut links, &Event::Position(player.id, player.position));
-                                }
-                            }
-                        }
+                        broadcast_update(&arena, &mut links, update);
                     }
                     if arena.tick.is_multiple_of(6) {
                         publish(&arena, &spectators)?;
@@ -258,6 +250,32 @@ pub async fn run(
                     let _ = connection(socket, id, generation, remote_ticks, &send, rx).await;
                     let _ = send.send(Input::Closed(id, generation)).await;
                 });
+            }
+        }
+    }
+}
+
+fn broadcast_update(arena: &Arena, links: &mut BTreeMap<u32, Link>, update: Update) {
+    match update {
+        Update::Launched {
+            player,
+            angle,
+            speed,
+        } => {
+            broadcast(links, &Event::Launch(player, angle, speed));
+        }
+        Update::Finished(trace) => {
+            broadcast(
+                links,
+                &Event::Trace(trace.owner, trace.angle, trace.speed, &trace.points),
+            );
+        }
+        Update::Repositioned { player, position } => {
+            broadcast(links, &Event::Position(player, position));
+        }
+        Update::NewRound => {
+            for player in arena.players() {
+                broadcast(links, &Event::Position(player.id, player.position));
             }
         }
     }
@@ -443,6 +461,74 @@ mod tests {
             ticks.store(512 * 3, Ordering::Relaxed);
             client.write_all(&burst).await.unwrap();
             assert!(matches!(commands.recv().await, Some(Input::Line(0, 0, line)) if line == b"u"));
+        })
+        .await
+        .unwrap();
+        worker.abort();
+    }
+    #[tokio::test]
+    async fn a_hit_writes_the_finished_trace_before_the_targets_new_position() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut client = TcpStream::connect(listener.local_addr().unwrap())
+            .await
+            .unwrap();
+        let (server, _) = listener.accept().await.unwrap();
+
+        let (input, _commands) = mpsc::channel(4);
+        let (output, outgoing) = mpsc::channel(4);
+        let worker =
+            tokio::spawn(async move { connection(server, 0, 0, None, &input, outgoing).await });
+        let mut links = BTreeMap::from([(
+            0,
+            Link {
+                generation: 0,
+                version: 9,
+                output,
+                failed: false,
+            },
+        )]);
+        let mut arena = Arena::new(NonZeroU16::MIN, 7);
+        arena.add_player(0);
+        arena.add_player(1);
+        let shooter = arena.player(0).unwrap();
+        shooter.position = [100.0, 100.0];
+        shooter.energy = 60.0;
+        shooter.speed = 50.0;
+        arena.player(1).unwrap().position = [120.0, 100.0];
+        arena.queue_aim(0, 0.0);
+
+        for update in arena.step() {
+            broadcast_update(&arena, &mut links, update);
+        }
+        let moved_to = arena.player(1).unwrap().position;
+
+        timeout(Duration::from_secs(2), async {
+            let mut welcome = vec![0; WELCOME.len()];
+            client.read_exact(&mut welcome).await.unwrap();
+            assert_eq!(client.read_u32_le().await.unwrap(), 5);
+            assert_eq!(client.read_u32_le().await.unwrap(), 0);
+            assert_eq!(client.read_f64_le().await.unwrap(), 0.0);
+            assert_eq!(client.read_f64_le().await.unwrap(), 50.0);
+            assert_eq!(client.read_u32_le().await.unwrap(), 6);
+            assert_eq!(client.read_u32_le().await.unwrap(), 0);
+            assert_eq!(client.read_f64_le().await.unwrap(), 0.0);
+            assert_eq!(client.read_f64_le().await.unwrap(), 50.0);
+            assert_eq!(client.read_u32_le().await.unwrap(), 2);
+            assert_eq!(client.read_f32_le().await.unwrap(), 100.0);
+            assert_eq!(client.read_f32_le().await.unwrap(), 100.0);
+            let x = client.read_f32_le().await.unwrap();
+            let y = client.read_f32_le().await.unwrap();
+            assert!((x - 120.0).hypot(y - 100.0) < 8.1);
+            assert_eq!(client.read_u32_le().await.unwrap(), 3);
+            assert_eq!(client.read_u32_le().await.unwrap(), 1);
+            assert_eq!(
+                [
+                    client.read_f32_le().await.unwrap(),
+                    client.read_f32_le().await.unwrap()
+                ],
+                moved_to
+            );
+            assert_ne!(moved_to, [120.0, 100.0]);
         })
         .await
         .unwrap();

@@ -15,6 +15,8 @@ const MAX_PATH: usize = 450;
 const MAX_VISIBLE_TRACES: usize = 36;
 const WELL_RADIUS: f32 = 28.0;
 const PROBE_RADIUS: f32 = 8.0;
+const INNER_BERTH: f32 = 0.30;
+const OUTER_BERTH: f32 = 0.40;
 
 #[derive(Clone, Serialize)]
 pub struct Player {
@@ -51,6 +53,7 @@ pub enum Update {
     NewRound,
     Launched { player: u32, angle: f64, speed: f64 },
     Finished(Trace),
+    Repositioned { player: u32, position: [f32; 2] },
 }
 
 pub struct Arena {
@@ -88,7 +91,7 @@ impl Arena {
             Player {
                 id,
                 name: format!("Probe {id}"),
-                position: spawn(id, self.clock.round()),
+                position: berth(id, self.clock.round(), OUTER_BERTH),
                 score: 0,
                 energy: START_ENERGY,
                 speed: 10.0,
@@ -186,7 +189,8 @@ impl Arena {
             }
 
             let wells = self.wells();
-            let finished = self.shots.extract_if(.., |shot| {
+            let round = self.clock.round();
+            self.shots.retain_mut(|shot| {
                 let owner = shot.trace.owner;
                 let [x, y] = *shot.trace.points.last().unwrap();
                 for well in wells {
@@ -199,41 +203,57 @@ impl Arena {
                 let next = [x + shot.velocity[0], y + shot.velocity[1]];
                 let contacts = wells
                     .iter()
-                    .map(|well| (well.position, well.radius, false))
+                    .map(|well| (well.position, well.radius, None))
                     .chain(
                         self.players
                             .values()
                             .filter(|target| target.id != owner)
-                            .map(|target| (target.position, PROBE_RADIUS, true)),
+                            .map(|target| (target.position, PROBE_RADIUS, Some(target.id))),
                     );
                 let contact = contacts
-                    .filter_map(|(center, radius, scoring)| {
-                        contact_time([x, y], next, center, radius).map(|t| (t, scoring))
+                    .filter_map(|(center, radius, target)| {
+                        contact_time([x, y], next, center, radius).map(|t| (t, target))
                     })
                     .min_by(|a, b| a.0.total_cmp(&b.0));
-                if let Some((t, scoring)) = contact {
-                    if scoring && let Some(player) = self.players.get_mut(&owner) {
-                        player.score += 1;
-                    }
-                    shot.trace
-                        .points
-                        .push([x + (next[0] - x) * t, y + (next[1] - y) * t]);
+                let end = contact.map_or(next, |(t, _)| {
+                    [x + (next[0] - x) * t, y + (next[1] - y) * t]
+                });
+                shot.trace.points.push(end);
+                if contact.is_none()
+                    && shot.trace.points.len() < MAX_PATH
+                    && (0.0..=SIZE[0]).contains(&next[0])
+                    && (0.0..=SIZE[1]).contains(&next[1])
+                {
                     return true;
                 }
-                shot.trace.points.push(next);
-                shot.trace.points.len() >= MAX_PATH
-                    || next[0] < 0.0
-                    || next[0] > SIZE[0]
-                    || next[1] < 0.0
-                    || next[1] > SIZE[1]
-            });
-            for shot in finished {
+
+                let trace = Trace {
+                    points: std::mem::take(&mut shot.trace.points),
+                    ..shot.trace
+                };
                 if self.traces.len() == MAX_VISIBLE_TRACES {
                     self.traces.pop_front();
                 }
-                self.traces.push_back(shot.trace.clone());
-                updates.push(Update::Finished(shot.trace));
-            }
+                self.traces.push_back(trace.clone());
+                updates.push(Update::Finished(trace));
+                if let Some((_, Some(id))) = contact {
+                    self.players.get_mut(&owner).unwrap().score += 1;
+                    let target = self.players.get_mut(&id).unwrap();
+                    let outer = berth(id, round, OUTER_BERTH);
+                    target.position = if target.position == outer {
+                        berth(id, round, INNER_BERTH)
+                    } else {
+                        outer
+                    };
+                    target.energy = START_ENERGY;
+                    target.pending_aim = None;
+                    updates.push(Update::Repositioned {
+                        player: id,
+                        position: target.position,
+                    });
+                }
+                false
+            });
             for player in self.players.values_mut() {
                 player.energy = (player.energy + 0.075).min(100.0);
             }
@@ -247,7 +267,7 @@ impl Arena {
             self.shots.clear();
             self.traces.clear();
             for player in self.players.values_mut() {
-                player.position = spawn(player.id, self.clock.round());
+                player.position = berth(player.id, self.clock.round(), OUTER_BERTH);
                 player.score = 0;
                 player.energy = START_ENERGY;
                 player.pending_aim = None;
@@ -278,10 +298,10 @@ fn contact_time(start: [f32; 2], end: [f32; 2], center: [f32; 2], radius: f32) -
     (0.0..=1.0).contains(&entry).then_some(entry)
 }
 
-fn spawn(id: u32, round: u64) -> [f32; 2] {
+fn berth(id: u32, round: u64, radius: f32) -> [f32; 2] {
     let bearing = id as f32 / CAPACITY as f32 * std::f32::consts::TAU + round as f32 * 0.415;
     [
-        SIZE[0] * (0.5 + 0.40 * bearing.cos()),
-        SIZE[1] * (0.5 + 0.40 * bearing.sin()),
+        SIZE[0] * (0.5 + radius * bearing.cos()),
+        SIZE[1] * (0.5 + radius * bearing.sin()),
     ]
 }
