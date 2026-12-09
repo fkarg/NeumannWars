@@ -264,7 +264,10 @@ impl Arena {
                 updates.push(Update::Finished(trace));
                 if let Some(id) = hit_player {
                     if owner != id {
-                        self.players.get_mut(&owner).unwrap().score += 1;
+                        let reward = self.players[&id].energy / 2.0;
+                        let shooter = self.players.get_mut(&owner).unwrap();
+                        shooter.score += 1;
+                        shooter.energy += reward;
                     }
                     let target = self.players.get_mut(&id).unwrap();
                     let outer = berth(id, round, OUTER_BERTH);

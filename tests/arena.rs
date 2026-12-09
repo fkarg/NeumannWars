@@ -12,9 +12,11 @@ fn a_fast_shot_that_crosses_a_probe_scores_and_stops_at_contact() {
     arena.add_player(1);
     let player = arena.player(0).unwrap();
     player.position = [100.0, 100.0];
-    player.energy = 60.0;
+    player.energy = 200.01;
     player.speed = 50.0;
-    arena.player(1).unwrap().position = [120.0, 100.0];
+    let target = arena.player(1).unwrap();
+    target.position = [120.0, 100.0];
+    target.energy = 120.0;
 
     arena.queue_aim(0, 0.0);
     let updates = arena.step();
@@ -33,13 +35,20 @@ fn a_fast_shot_that_crosses_a_probe_scores_and_stops_at_contact() {
     else {
         panic!("shot crossed the probe but did not end this tick");
     };
-    assert_eq!(arena.player(0).unwrap().score, 1);
+    let shooter = arena.player(0).unwrap();
+    assert_eq!(shooter.score, 1);
+    // Pay for the shot, refill both players, then award half the target's balance.
+    assert!((shooter.energy - 210.06).abs() < 1e-10);
     assert_eq!(arena.player(1).unwrap().energy, 20.0);
     assert_eq!(arena.player(1).unwrap().position, *position);
     assert_ne!(*position, [120.0, 100.0]);
     let contact = trace.points.last().unwrap();
     assert!((contact[0] - 116.0).abs() < 0.01);
     assert!((f64::from(contact[0]) - 120.0).hypot(f64::from(contact[1]) - 100.0) <= 4.0);
+
+    // A hit can take the shooter above the cap until the next refill.
+    arena.step();
+    assert_eq!(arena.player(0).unwrap().energy, 200.01);
 }
 
 #[test]
