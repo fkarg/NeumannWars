@@ -20,6 +20,20 @@ Use `--bot-view-only` to disable the full live endpoint. The **Last round** butt
 
 The server supports the legacy v8 and v9 handshakes and gameplay messages used by the target bots. The dimensions, wire coordinates and shot angle convention match those clients. Gravity, collisions, energy and scoring follow the NeumannWars rules. The simulation owns the 60 Hz round clock and sends snapshots to browsers over HTTP server-sent events.
 
+## Host an arena
+
+Build from this checkout on the host. The image runs the headless server as an unprivileged user.
+
+```sh
+docker build -t neumannwars .
+docker run -d --name neumannwars --restart unless-stopped --read-only \
+  -p 3490:3490/tcp -p 127.0.0.1:8080:8080/tcp neumannwars
+```
+
+Bots connect directly to TCP port 3490 on the host. For public browser viewing, route an HTTPS hostname at its root to HTTP on `127.0.0.1:8080`. Keep response buffering off for the server-sent event streams under `/watch/`. The bot port and browser hostname serve separate protocols.
+
+Append server flags after the image name. For example, append `--bot-view-only --end-card-seconds 20` to restrict the live view and use a longer end card. The latest replay is in memory and expires when the server restarts.
+
 ## Verify
 
 ```sh
