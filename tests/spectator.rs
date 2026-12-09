@@ -98,6 +98,15 @@ async fn the_full_replay_becomes_public_only_after_the_round() {
     );
 
     spectators
+        .complete_round(Frame {
+            round: 3,
+            tick: 19,
+            scene: json!({"scores":[[1,2]]}),
+        })
+        .unwrap();
+    // Live end-card samples don't change a completed replay.
+    publish(&spectators, 20);
+    spectators
         .publish(
             Frame {
                 round: 4,
@@ -138,6 +147,7 @@ async fn the_full_replay_becomes_public_only_after_the_round() {
         [
             json!({"round":3,"tick":17,"scene":{"planets":[{"x":53,"y":21,"radius":8}]}}),
             json!({"round":3,"tick":18,"scene":{"planets":[{"x":53,"y":21,"radius":8}]}}),
+            json!({"round":3,"tick":19,"scene":{"scores":[[1,2]]}}),
         ]
     );
 }

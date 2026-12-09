@@ -75,6 +75,12 @@ impl Spectators {
         Ok(())
     }
 
+    /// Archive the final state after the round's last playing tick.
+    pub fn complete_round(&self, frame: Frame<impl Serialize>) -> serde_json::Result<()> {
+        self.replays.complete(Packet::encode(frame)?);
+        Ok(())
+    }
+
     pub fn router(&self) -> Router {
         let router = Router::new()
             .route("/watch/bot", get(stream))

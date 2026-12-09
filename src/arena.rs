@@ -164,6 +164,10 @@ impl Arena {
     }
 
     pub fn step(&mut self) -> Vec<Update> {
+        self.step_with_round_end(|_| {})
+    }
+
+    pub(crate) fn step_with_round_end(&mut self, final_state: impl FnOnce(&Self)) -> Vec<Update> {
         let mut updates = Vec::new();
         if self.clock.phase() == Phase::Playing {
             let pending: Vec<_> = self
@@ -252,6 +256,10 @@ impl Arena {
             }
         }
 
+        self.tick += 1;
+        if self.clock.phase() == Phase::Playing && self.clock.ticks_remaining() == 1 {
+            final_state(self);
+        }
         let round = self.clock.round();
         self.clock.step();
         if self.clock.round() != round {
@@ -266,8 +274,6 @@ impl Arena {
                 player.pending_aim = None;
             }
             updates.push(Update::NewRound);
-        } else {
-            self.tick += 1;
         }
         updates
     }
@@ -308,4 +314,36 @@ fn berth(id: u32, round: u64, radius: f32) -> [f32; 2] {
         SIZE[0] * (0.5 + radius * bearing.cos()),
         SIZE[1] * (0.5 + radius * bearing.sin()),
     ]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn round_end_captures_a_last_tick_hit_before_resetting_scores() {
+        let mut arena = Arena::new(NonZeroU16::MIN, 0);
+        arena.add_player(0);
+        arena.add_player(1);
+        let shooter = arena.player(0).unwrap();
+        shooter.position = [100.0, 100.0];
+        shooter.energy = 60.0;
+        shooter.speed = 50.0;
+        arena.player(1).unwrap().position = [120.0, 100.0];
+        for _ in 0..59 {
+            arena.step_with_round_end(|_| panic!("early final frame"));
+        }
+        arena.queue_aim(0, 0.0);
+        let mut final_score = None;
+        arena.step_with_round_end(|finished| {
+            assert_eq!(finished.clock.round(), 1);
+            assert_eq!(finished.tick, 60);
+            assert_eq!(finished.traces().count(), 1);
+            final_score = Some(finished.players().next().unwrap().score);
+        });
+        assert_eq!(final_score, Some(1));
+        assert_eq!(arena.clock.round(), 2);
+        assert_eq!(arena.tick, 0);
+        assert_eq!(arena.players().next().unwrap().score, 0);
+    }
 }

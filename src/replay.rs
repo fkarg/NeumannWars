@@ -34,26 +34,25 @@ impl Write for BoundedBuffer {
     }
 }
 
+struct Recording {
+    frame: Arc<Packet>,
+    final_frame: bool,
+}
+
 pub(crate) struct Replays {
-    frames: mpsc::Sender<Arc<Packet>>,
+    frames: mpsc::Sender<Recording>,
     completed: watch::Receiver<Option<Bytes>>,
 }
 
 impl Replays {
     pub fn new() -> Self {
-        let (frames, mut input) = mpsc::channel::<Arc<Packet>>(16);
+        let (frames, mut input) = mpsc::channel::<Recording>(16);
         let (completed, available) = watch::channel(None);
         std::thread::spawn(move || {
             let mut active_round = None;
             let mut writer: Option<GzEncoder<BoundedBuffer>> = None;
-            while let Some(frame) = input.blocking_recv() {
+            while let Some(Recording { frame, final_frame }) = input.blocking_recv() {
                 if active_round != Some(frame.round) {
-                    if let Some(previous) = writer.take()
-                        && let Ok(buffer) = previous.finish()
-                    {
-                        completed.send_replace(Some(Bytes::from(buffer.0)));
-                    }
-
                     active_round = Some(frame.round);
                     writer = Some(GzEncoder::new(
                         BoundedBuffer::default(),
@@ -68,6 +67,12 @@ impl Replays {
                 {
                     writer = None;
                 }
+                if final_frame
+                    && let Some(previous) = writer.take()
+                    && let Ok(buffer) = previous.finish()
+                {
+                    completed.send_replace(Some(Bytes::from(buffer.0)));
+                }
             }
         });
         Self {
@@ -79,7 +84,21 @@ impl Replays {
     /// Recording can miss sampled frames under sustained pressure. It never waits
     /// on the compressor or delays the simulation.
     pub fn record(&self, frame: Arc<Packet>) {
-        let _ = self.frames.try_send(frame);
+        // Leave the last queue slot for the final frame. A replay without its final frame
+        // is never released, even if the compressor falls behind a whole round.
+        if self.frames.capacity() > 1 {
+            let _ = self.frames.try_send(Recording {
+                frame,
+                final_frame: false,
+            });
+        }
+    }
+
+    pub fn complete(&self, frame: Arc<Packet>) {
+        let _ = self.frames.try_send(Recording {
+            frame,
+            final_frame: true,
+        });
     }
 
     pub fn router(&self) -> Router {

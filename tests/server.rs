@@ -203,3 +203,52 @@ async fn a_command_batch_reports_energy_before_launching_its_last_aim() {
     .unwrap();
     task.abort();
 }
+
+#[tokio::test]
+async fn a_round_without_an_end_card_replays_its_last_playing_tick() {
+    use axum::{
+        body::Body,
+        http::{Request, StatusCode},
+    };
+    use http_body_util::BodyExt;
+    use std::io::Read;
+    use tower::ServiceExt;
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let spectators = Spectators::new(false);
+    let watch = spectators.router();
+    let task = tokio::spawn(server::run(listener, spectators, NonZeroU16::MIN, 0));
+
+    let replay = timeout(Duration::from_secs(3), async {
+        loop {
+            let response = watch
+                .clone()
+                .oneshot(
+                    Request::get("/watch/replay/latest")
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            if response.status() == StatusCode::OK {
+                break response;
+            }
+            assert_eq!(response.status(), StatusCode::NOT_FOUND);
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .unwrap();
+    task.abort();
+
+    let bytes = replay.into_body().collect().await.unwrap().to_bytes();
+    let mut ndjson = String::new();
+    flate2::read::GzDecoder::new(bytes.as_ref())
+        .read_to_string(&mut ndjson)
+        .unwrap();
+    let frame: serde_json::Value = serde_json::from_str(ndjson.lines().last().unwrap()).unwrap();
+    assert_eq!(frame["round"], 1);
+    assert_eq!(frame["tick"], 60);
+    assert_eq!(frame["scene"]["full"]["end_card"], true);
+    assert_eq!(frame["scene"]["full"]["ticks_remaining"], 0);
+}

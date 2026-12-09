@@ -140,7 +140,7 @@ struct FullScene<'a> {
     ticks_remaining: u32,
 }
 
-fn publish(arena: &Arena, spectators: &Spectators) -> serde_json::Result<()> {
+fn publish(arena: &Arena, spectators: &Spectators, final_frame: bool) -> serde_json::Result<()> {
     let players: Vec<_> = arena
         .players()
         .map(|player| PublicPlayer {
@@ -156,24 +156,32 @@ fn publish(arena: &Arena, spectators: &Spectators) -> serde_json::Result<()> {
         traces: &traces,
         full: None,
     };
-    spectators.publish(
-        Frame {
-            round: arena.clock.round(),
-            tick: arena.tick,
-            scene: Scene {
-                full: Some(FullScene {
-                    wells: arena.wells(),
-                    shots: arena.in_flight().collect(),
-                    scores: arena
-                        .players()
-                        .map(|player| (player.id, player.score))
-                        .collect(),
-                    end_card: arena.clock.phase() == Phase::EndCard,
-                    ticks_remaining: arena.clock.ticks_remaining(),
-                }),
-                ..scene
-            },
+    let full = Frame {
+        round: arena.clock.round(),
+        tick: arena.tick,
+        scene: Scene {
+            full: Some(FullScene {
+                wells: arena.wells(),
+                shots: arena.in_flight().collect(),
+                scores: arena
+                    .players()
+                    .map(|player| (player.id, player.score))
+                    .collect(),
+                end_card: final_frame || arena.clock.phase() == Phase::EndCard,
+                ticks_remaining: if final_frame {
+                    0
+                } else {
+                    arena.clock.ticks_remaining()
+                },
+            }),
+            ..scene
         },
+    };
+    if final_frame {
+        return spectators.complete_round(full);
+    }
+    spectators.publish(
+        full,
         Frame {
             round: arena.clock.round(),
             tick: arena.tick,
@@ -195,7 +203,7 @@ pub async fn run(
     let mut generation = 0;
     let network_ticks = Arc::new(AtomicU64::new(0));
     let mut ticks = TickSchedule::new(Instant::now());
-    publish(&arena, &spectators)?;
+    publish(&arena, &spectators, false)?;
 
     loop {
         tokio::select! {
@@ -221,12 +229,16 @@ pub async fn run(
                     for id in failed {
                         leave(&mut arena, &mut links, id);
                     }
-                    let updates = arena.step();
+                    let mut final_frame = Ok(());
+                    let updates = arena.step_with_round_end(|arena| {
+                        final_frame = publish(arena, &spectators, true);
+                    });
+                    final_frame?;
                     for update in updates {
                         broadcast_update(&arena, &mut links, update);
                     }
                     if arena.tick.is_multiple_of(6) {
-                        publish(&arena, &spectators)?;
+                        publish(&arena, &spectators, false)?;
                     }
                 }
             }

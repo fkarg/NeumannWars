@@ -95,7 +95,9 @@
       const clock = `${Math.floor(time / 60)}:${String(time % 60).padStart(2, '0')}`;
       const summary = full?.end_card ? `Round ${frame.round} complete · Next round in ${clock}`
         : full ? `Round ${frame.round} · ${clock} remaining` : 'Bot view · Live';
-      const message = replay ? `Replay · ${summary}` : summary;
+      const message = replay
+        ? (full?.end_card ? `Replay · Round ${frame.round} complete` : `Replay · ${summary}`)
+        : summary;
       if (status.textContent !== message) status.textContent = message;
     }
 
