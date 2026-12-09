@@ -5,11 +5,13 @@ use std::{
 
 use serde::Serialize;
 
-use crate::round_clock::{Phase, RoundClock};
+use crate::round_clock::{Phase, RoundClock, TICKS_PER_SECOND};
 
 pub const SIZE: [f32; 2] = [1885.6, 1060.7];
 pub const CAPACITY: u32 = 12;
 const START_ENERGY: f64 = 20.0;
+const ENERGY_REFILL_PER_TICK: f64 = 2.0 / TICKS_PER_SECOND as f64;
+const ENERGY_CAP: f64 = 200.01;
 const MAX_SHOTS_PER_PLAYER: usize = 12;
 const MAX_PATH: usize = 450;
 const MAX_VISIBLE_TRACES: usize = 36;
@@ -169,7 +171,8 @@ impl Arena {
 
     pub(crate) fn step_with_round_end(&mut self, final_state: impl FnOnce(&Self)) -> Vec<Update> {
         let mut updates = Vec::new();
-        if self.clock.phase() == Phase::Playing {
+        let playing = self.clock.phase() == Phase::Playing;
+        if playing {
             let pending: Vec<_> = self
                 .players
                 .values()
@@ -184,7 +187,14 @@ impl Arena {
                     });
                 }
             }
+        }
 
+        // Launches spend the previous balance. Refilling happens before any hit resets.
+        for player in self.players.values_mut() {
+            player.energy = (player.energy + ENERGY_REFILL_PER_TICK).min(ENERGY_CAP);
+        }
+
+        if playing {
             let wells = self.wells();
             let round = self.clock.round();
             self.shots.retain_mut(|shot| {
@@ -251,9 +261,6 @@ impl Arena {
                 }
                 false
             });
-            for player in self.players.values_mut() {
-                player.energy = (player.energy + 0.075).min(100.0);
-            }
         }
 
         self.tick += 1;

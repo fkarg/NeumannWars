@@ -1,6 +1,9 @@
 use std::num::NonZeroU16;
 
-use neumannwars::arena::{Arena, Update};
+use neumannwars::{
+    arena::{Arena, Update},
+    round_clock::Phase,
+};
 
 #[test]
 fn a_fast_shot_that_crosses_a_probe_scores_and_stops_at_contact() {
@@ -31,6 +34,7 @@ fn a_fast_shot_that_crosses_a_probe_scores_and_stops_at_contact() {
         panic!("shot crossed the probe but did not end this tick");
     };
     assert_eq!(arena.player(0).unwrap().score, 1);
+    assert_eq!(arena.player(1).unwrap().energy, 20.0);
     assert_eq!(arena.player(1).unwrap().position, *position);
     assert_ne!(*position, [120.0, 100.0]);
     let contact = trace.points.last().unwrap();
@@ -115,4 +119,30 @@ fn the_same_shot_sees_the_same_gravity_later_in_the_round() {
     let second = fire_and_collect(&mut arena);
     assert_eq!(first, second);
     assert_eq!(arena.wells().map(|well| well.position), initial_wells);
+}
+
+#[test]
+fn energy_refills_at_the_legacy_rate_during_play_and_the_end_card() {
+    let mut arena = Arena::new(NonZeroU16::MIN, 7);
+    arena.add_player(0);
+    for _ in 0..60 {
+        arena.step();
+    }
+    assert_eq!(arena.clock.phase(), Phase::EndCard);
+    assert!((arena.player(0).unwrap().energy - 22.0).abs() < 1e-10);
+    for _ in 0..60 {
+        arena.step();
+    }
+    assert!((arena.player(0).unwrap().energy - 24.0).abs() < 1e-10);
+}
+
+#[test]
+fn refilling_stops_at_the_legacy_energy_cap() {
+    let mut arena = Arena::new(NonZeroU16::MIN, 7);
+    arena.add_player(0);
+    arena.player(0).unwrap().energy = 200.0;
+    arena.step();
+    assert_eq!(arena.player(0).unwrap().energy, 200.01);
+    arena.step();
+    assert_eq!(arena.player(0).unwrap().energy, 200.01);
 }
