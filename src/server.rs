@@ -3,6 +3,10 @@ use std::{
     io,
     net::{IpAddr, Ipv4Addr, Ipv6Addr},
     num::NonZeroU16,
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    },
     time::Duration,
 };
 
@@ -27,8 +31,34 @@ const WRITE_TIMEOUT: Duration = Duration::from_secs(2);
 const STARTUP_TIMEOUT: Duration = Duration::from_secs(10);
 const IDLE_TIMEOUT: Duration = Duration::from_secs(300);
 const REMOTE_BURST: usize = 512;
-const REMOTE_REFILL: Duration = Duration::from_millis(50);
+const REMOTE_TICKS_PER_BYTE: u64 = 3;
 const WELCOME: &[u8] = b"\r\nNeumannWars. Use b 8 or b 9 for bot mode.\r\n> ";
+
+struct RemoteBudget {
+    available: usize,
+    last_refill: u64,
+}
+
+impl RemoteBudget {
+    fn new(network_tick: u64) -> Self {
+        Self {
+            available: REMOTE_BURST,
+            last_refill: network_tick / REMOTE_TICKS_PER_BYTE,
+        }
+    }
+
+    fn charge(&mut self, network_tick: u64, bytes: usize) -> bool {
+        let refill = network_tick / REMOTE_TICKS_PER_BYTE;
+        let granted = (refill - self.last_refill).min(REMOTE_BURST as u64) as usize;
+        self.last_refill = refill;
+        self.available = (self.available + granted).min(REMOTE_BURST);
+        let Some(remaining) = self.available.checked_sub(bytes) else {
+            return false;
+        };
+        self.available = remaining;
+        true
+    }
+}
 
 enum Input {
     Line(u32, u64, Vec<u8>),
@@ -136,6 +166,7 @@ pub async fn run(
     let mut links = BTreeMap::<u32, Link>::new();
     let (send, mut input) = mpsc::channel(256);
     let mut generation = 0;
+    let network_ticks = Arc::new(AtomicU64::new(0));
     let mut ticks = interval(Duration::from_secs_f64(1.0 / f64::from(TICKS_PER_SECOND)));
     ticks.set_missed_tick_behavior(MissedTickBehavior::Delay);
     publish(&arena, &spectators)?;
@@ -143,6 +174,8 @@ pub async fn run(
     loop {
         tokio::select! {
             _ = ticks.tick() => {
+                // Count ticks the server actually runs, across all rounds.
+                network_ticks.fetch_add(1, Ordering::Relaxed);
                 // A fixed bound protects the simulation under continuous input.
                 for _ in 0..256 {
                     let Ok(message) = input.try_recv() else { break };
@@ -187,12 +220,14 @@ pub async fn run(
                 let (tx, rx) = mpsc::channel(OUTPUT_LIMIT);
                 links.insert(id, Link { generation, version: 0, output: tx, failed: false });
                 let send = send.clone();
+                let network_ticks = Arc::clone(&network_ticks);
                 tokio::spawn(async move {
                     let local = matches!(
                         peer.ip().to_canonical(),
                         IpAddr::V4(Ipv4Addr::LOCALHOST) | IpAddr::V6(Ipv6Addr::LOCALHOST)
                     );
-                    let _ = connection(socket, id, generation, local, &send, rx).await;
+                    let remote_ticks = (!local).then_some(network_ticks.as_ref());
+                    let _ = connection(socket, id, generation, remote_ticks, &send, rx).await;
                     let _ = send.send(Input::Closed(id, generation)).await;
                 });
             }
@@ -263,7 +298,7 @@ async fn connection(
     mut socket: TcpStream,
     id: u32,
     generation: u64,
-    local: bool,
+    remote_ticks: Option<&AtomicU64>,
     tx: &mpsc::Sender<Input>,
     mut rx: mpsc::Receiver<Vec<u8>>,
 ) -> io::Result<()> {
@@ -272,8 +307,8 @@ async fn connection(
     timeout(WRITE_TIMEOUT, writer.write_all(WELCOME)).await??;
     let mut input = [0; 1024];
     let mut line = Vec::new();
-    let mut budget = REMOTE_BURST;
-    let mut last_refill = Instant::now();
+    let mut remote =
+        remote_ticks.map(|ticks| (ticks, RemoteBudget::new(ticks.load(Ordering::Relaxed))));
     let deadline = sleep(STARTUP_TIMEOUT);
     tokio::pin!(deadline);
     loop {
@@ -282,13 +317,10 @@ async fn connection(
             read = reader.read(&mut input) => {
                 let count = read?;
                 if count == 0 { return Ok(()) }
-                if !local {
-                    let refill = (last_refill.elapsed().as_millis() / REMOTE_REFILL.as_millis())
-                        .min(REMOTE_BURST as u128) as u32;
-                    last_refill += REMOTE_REFILL * refill;
-                    budget = (budget + refill as usize).min(REMOTE_BURST);
-                    let Some(remaining) = budget.checked_sub(count) else { return Ok(()) };
-                    budget = remaining;
+                if let Some((ticks, budget)) = &mut remote
+                    && !budget.charge(ticks.load(Ordering::Relaxed), count)
+                {
+                    return Ok(());
                 }
                 for &byte in &input[..count] {
                     match byte {
@@ -312,5 +344,56 @@ async fn connection(
                 timeout(WRITE_TIMEOUT, writer.write_all(&data)).await??;
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn remote_budget_refills_on_every_third_shared_tick_up_to_a_burst() {
+        let mut budget = RemoteBudget::new(1);
+        assert!(budget.charge(1, 512));
+        assert!(!budget.charge(2, 1));
+        assert!(budget.charge(3, 1));
+        assert!(!budget.charge(5, 1));
+        assert!(budget.charge(6, 1));
+        assert!(budget.charge(3_000, 512));
+        assert!(!budget.charge(3_000, 1));
+    }
+
+    #[tokio::test]
+    async fn remote_socket_replenishes_its_byte_budget_from_network_ticks() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut client = TcpStream::connect(listener.local_addr().unwrap())
+            .await
+            .unwrap();
+        let (server, _) = listener.accept().await.unwrap();
+
+        let ticks = Arc::new(AtomicU64::new(0));
+        let network_ticks = Arc::clone(&ticks);
+        let (input, mut commands) = mpsc::channel(4);
+        let (_output, output) = mpsc::channel(4);
+        let worker = tokio::spawn(async move {
+            connection(server, 0, 0, Some(&network_ticks), &input, output).await
+        });
+
+        timeout(Duration::from_secs(2), async {
+            let mut welcome = vec![0; WELCOME.len()];
+            client.read_exact(&mut welcome).await.unwrap();
+            let mut burst = vec![b'\n'; 510];
+            burst.extend_from_slice(b"u\n");
+            client.write_all(&burst).await.unwrap();
+            assert!(matches!(commands.recv().await, Some(Input::Line(0, 0, line)) if line == b"u"));
+
+            // Refill a complete burst using tick progress, without 25 seconds of waiting.
+            ticks.store(512 * 3, Ordering::Relaxed);
+            client.write_all(&burst).await.unwrap();
+            assert!(matches!(commands.recv().await, Some(Input::Line(0, 0, line)) if line == b"u"));
+        })
+        .await
+        .unwrap();
+        worker.abort();
     }
 }
