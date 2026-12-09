@@ -1,0 +1,259 @@
+use std::{
+    collections::{BTreeMap, VecDeque},
+    num::NonZeroU16,
+};
+
+use serde::Serialize;
+
+use crate::round_clock::{Phase, RoundClock};
+
+pub const SIZE: [f32; 2] = [1885.6, 1060.7];
+pub const CAPACITY: u32 = 12;
+const START_ENERGY: f64 = 20.0;
+const MAX_SHOTS_PER_PLAYER: usize = 12;
+const MAX_PATH: usize = 450;
+const MAX_VISIBLE_TRACES: usize = 36;
+const WELL_RADIUS: f32 = 28.0;
+const PROBE_RADIUS: f32 = 8.0;
+
+#[derive(Clone, Serialize)]
+pub struct Player {
+    pub id: u32,
+    pub name: String,
+    pub position: [f32; 2],
+    pub score: u32,
+    pub energy: f64,
+    pub speed: f64,
+}
+
+#[derive(Clone, Serialize)]
+pub struct Trace {
+    pub owner: u32,
+    pub angle: f64,
+    pub speed: f64,
+    pub points: Vec<[f32; 2]>,
+}
+
+struct Shot {
+    trace: Trace,
+    velocity: [f32; 2],
+}
+
+#[derive(Clone, Copy, Serialize)]
+pub struct Well {
+    pub position: [f32; 2],
+    pub radius: f32,
+}
+
+pub enum Update {
+    NewRound,
+    Finished(Trace),
+}
+
+pub struct Arena {
+    pub clock: RoundClock,
+    pub tick: u64,
+    well_phase: f32,
+    players: BTreeMap<u32, Player>,
+    shots: Vec<Shot>,
+    traces: VecDeque<Trace>,
+}
+
+impl Arena {
+    pub fn new(play_seconds: NonZeroU16, end_card_seconds: u16) -> Self {
+        Self {
+            clock: RoundClock::new(play_seconds, end_card_seconds),
+            tick: 0,
+            well_phase: rand::random_range(0.0..std::f32::consts::TAU),
+            players: BTreeMap::new(),
+            shots: Vec::new(),
+            traces: VecDeque::new(),
+        }
+    }
+
+    pub fn players(&self) -> impl Iterator<Item = &Player> {
+        self.players.values()
+    }
+
+    pub fn player(&mut self, id: u32) -> Option<&mut Player> {
+        self.players.get_mut(&id)
+    }
+
+    pub fn add_player(&mut self, id: u32) {
+        self.players.insert(
+            id,
+            Player {
+                id,
+                name: format!("Probe {id}"),
+                position: spawn(id, self.clock.round()),
+                score: 0,
+                energy: START_ENERGY,
+                speed: 10.0,
+            },
+        );
+    }
+
+    pub fn remove_player(&mut self, id: u32) {
+        self.players.remove(&id);
+        self.clear_traces(id);
+        self.shots.retain(|shot| shot.trace.owner != id);
+    }
+
+    pub fn clear_traces(&mut self, id: u32) {
+        self.traces.retain(|trace| trace.owner != id);
+    }
+
+    pub fn traces(&self) -> impl Iterator<Item = &Trace> {
+        self.traces.iter()
+    }
+
+    pub fn in_flight(&self) -> impl Iterator<Item = &Trace> {
+        self.shots.iter().map(|shot| &shot.trace)
+    }
+
+    pub fn wells(&self) -> [Well; 2] {
+        let phase = self.tick as f32 * 0.003 + self.well_phase;
+        [phase, phase + std::f32::consts::PI].map(|phase| Well {
+            position: [
+                SIZE[0] * 0.5 + phase.cos() * 360.0,
+                SIZE[1] * 0.5 + phase.sin() * 210.0,
+            ],
+            radius: WELL_RADIUS,
+        })
+    }
+
+    pub fn fire(&mut self, id: u32, angle: f64) -> Option<f64> {
+        let player = self.players.get_mut(&id)?;
+        let speed = player.speed;
+        if self.clock.phase() != Phase::Playing
+            || !angle.is_finite()
+            || !(1.0..=50.0).contains(&speed)
+            || player.energy < speed
+            || self
+                .shots
+                .iter()
+                .filter(|shot| shot.trace.owner == id)
+                .count()
+                >= MAX_SHOTS_PER_PLAYER
+        {
+            return None;
+        }
+        let heading = angle.to_radians();
+        player.energy -= speed;
+        self.shots.push(Shot {
+            trace: Trace {
+                owner: id,
+                angle,
+                speed,
+                points: vec![player.position],
+            },
+            velocity: [
+                (heading.cos() * speed) as f32,
+                (-heading.sin() * speed) as f32,
+            ],
+        });
+        Some(speed)
+    }
+
+    pub fn step(&mut self) -> Vec<Update> {
+        let mut updates = Vec::new();
+        if self.clock.phase() == Phase::Playing {
+            let wells = self.wells();
+            let finished = self.shots.extract_if(.., |shot| {
+                let owner = shot.trace.owner;
+                let [x, y] = *shot.trace.points.last().unwrap();
+                for well in wells {
+                    let dx = well.position[0] - x;
+                    let dy = well.position[1] - y;
+                    let gravity = 22_000.0 / (dx * dx + dy * dy + 400.0).powf(1.5);
+                    shot.velocity[0] += dx * gravity;
+                    shot.velocity[1] += dy * gravity;
+                }
+                let next = [x + shot.velocity[0], y + shot.velocity[1]];
+                let contacts = wells
+                    .iter()
+                    .map(|well| (well.position, well.radius, false))
+                    .chain(
+                        self.players
+                            .values()
+                            .filter(|target| target.id != owner)
+                            .map(|target| (target.position, PROBE_RADIUS, true)),
+                    );
+                let contact = contacts
+                    .filter_map(|(center, radius, scoring)| {
+                        contact_time([x, y], next, center, radius).map(|t| (t, scoring))
+                    })
+                    .min_by(|a, b| a.0.total_cmp(&b.0));
+                if let Some((t, scoring)) = contact {
+                    if scoring && let Some(player) = self.players.get_mut(&owner) {
+                        player.score += 1;
+                    }
+                    shot.trace
+                        .points
+                        .push([x + (next[0] - x) * t, y + (next[1] - y) * t]);
+                    return true;
+                }
+                shot.trace.points.push(next);
+                shot.trace.points.len() >= MAX_PATH
+                    || next[0] < 0.0
+                    || next[0] > SIZE[0]
+                    || next[1] < 0.0
+                    || next[1] > SIZE[1]
+            });
+            for shot in finished {
+                if self.traces.len() == MAX_VISIBLE_TRACES {
+                    self.traces.pop_front();
+                }
+                self.traces.push_back(shot.trace.clone());
+                updates.push(Update::Finished(shot.trace));
+            }
+            for player in self.players.values_mut() {
+                player.energy = (player.energy + 0.075).min(100.0);
+            }
+        }
+
+        let round = self.clock.round();
+        self.clock.step();
+        if self.clock.round() != round {
+            self.tick = 0;
+            self.well_phase = rand::random_range(0.0..std::f32::consts::TAU);
+            self.shots.clear();
+            self.traces.clear();
+            for player in self.players.values_mut() {
+                player.position = spawn(player.id, self.clock.round());
+                player.score = 0;
+                player.energy = START_ENERGY;
+            }
+            updates.push(Update::NewRound);
+        } else {
+            self.tick += 1;
+        }
+        updates
+    }
+}
+
+/// Earliest intersection of a traveled segment with a circular target.
+fn contact_time(start: [f32; 2], end: [f32; 2], center: [f32; 2], radius: f32) -> Option<f32> {
+    let [dx, dy] = [end[0] - start[0], end[1] - start[1]];
+    let [x, y] = [start[0] - center[0], start[1] - center[1]];
+    let c = x * x + y * y - radius * radius;
+    if c <= 0.0 {
+        return Some(0.0);
+    }
+    let a = dx * dx + dy * dy;
+    let b = x * dx + y * dy;
+    let discriminant = b * b - a * c;
+    if a == 0.0 || discriminant < 0.0 {
+        return None;
+    }
+    let entry = (-b - discriminant.sqrt()) / a;
+    (0.0..=1.0).contains(&entry).then_some(entry)
+}
+
+fn spawn(id: u32, round: u64) -> [f32; 2] {
+    let bearing = id as f32 / CAPACITY as f32 * std::f32::consts::TAU + round as f32 * 0.415;
+    [
+        SIZE[0] * (0.5 + 0.40 * bearing.cos()),
+        SIZE[1] * (0.5 + 0.40 * bearing.sin()),
+    ]
+}

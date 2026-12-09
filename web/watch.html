@@ -1,0 +1,169 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>NeumannWars</title>
+  <style>
+    :root { color-scheme: dark; font-family: system-ui, sans-serif; background: #101520; color: #eef4fa; }
+    body { margin: 0; }
+    main { max-width: 76rem; margin: auto; padding: 1.5rem; }
+    header, .views { display: flex; align-items: center; flex-wrap: wrap; gap: .75rem; }
+    header { justify-content: space-between; margin-bottom: 1rem; }
+    h1 { margin: 0; font-size: clamp(1.3rem, 3vw, 2rem); }
+    button { font: inherit; padding: .5rem .85rem; border: 1px solid #53667c; border-radius: .35rem; background: #192334; color: inherit; cursor: pointer; }
+    button[aria-pressed="true"] { color: #101520; background: #90e2d0; border-color: #90e2d0; }
+    canvas { width: 100%; aspect-ratio: 16 / 9; background: #0a111c; border: 1px solid #35445a; display: block; }
+    #status { color: #bcc9d8; margin: .75rem 0 0; }
+    ol { display: flex; flex-wrap: wrap; gap: .5rem 1.35rem; padding-left: 1.5rem; }
+  </style>
+</head>
+<body>
+  <main>
+    <header>
+      <h1>NeumannWars</h1>
+      <div class="views" aria-label="Watch mode" role="group">
+        <button id="full" aria-pressed="false" hidden>Full live</button>
+        <button id="bot" aria-pressed="false">Bot view</button>
+        <button id="replay" aria-pressed="false">Last round</button>
+      </div>
+    </header>
+    <canvas id="arena" width="1600" height="900" aria-label="Arena map"></canvas>
+    <p id="status" role="status">Connecting…</p>
+    <ol id="players" aria-label="Players"></ol>
+  </main>
+  <script type="module">
+    const canvas = document.querySelector('#arena');
+    const context = canvas.getContext('2d');
+    const status = document.querySelector('#status');
+    const players = document.querySelector('#players');
+    const buttons = {
+      full: document.querySelector('#full'),
+      bot: document.querySelector('#bot'),
+      replay: document.querySelector('#replay')
+    };
+    const colors = ['#90e2d0', '#f4b77b', '#a8bbfb', '#f3a5bb', '#c4e27b', '#bfb0f4'];
+    let source;
+    let playback;
+    let lastRoster = '';
+    const color = id => colors[id % colors.length];
+
+    function draw(frame, replay = false) {
+      const {size, players: roster, traces, full} = frame.scene;
+      const x = value => value / size[0] * canvas.width;
+      const y = value => value / size[1] * canvas.height;
+      context.clearRect(0, 0, canvas.width, canvas.height);
+      function disc(point, radius, fill) {
+        context.beginPath();
+        context.arc(x(point[0]), y(point[1]), radius, 0, Math.PI * 2);
+        context.fillStyle = fill;
+        context.fill();
+      }
+      function trace(path, opacity) {
+        context.beginPath();
+        path.points.forEach(([px, py], index) => {
+          if (index === 0) context.moveTo(x(px), y(py));
+          else context.lineTo(x(px), y(py));
+        });
+        context.globalAlpha = opacity;
+        context.strokeStyle = color(path.owner);
+        context.lineWidth = 2;
+        context.stroke();
+        context.globalAlpha = 1;
+      }
+      traces.forEach(path => trace(path, .3));
+      if (full) {
+        full.wells.forEach(well => disc(well.position, x(well.radius), '#477795'));
+        full.shots.forEach(path => {
+          trace(path, .65);
+          disc(path.points.at(-1), 4, color(path.owner));
+        });
+      }
+      roster.forEach(player => disc(player.position, 6, color(player.id)));
+      const scores = new Map(full?.scores ?? []);
+      const rosterKey = JSON.stringify([roster.map(({id, name}) => [id, name]), full?.scores]);
+      if (rosterKey !== lastRoster) {
+        players.replaceChildren(...roster.map(({id, name}) => {
+          const label = document.createElement('li');
+          label.textContent = scores.has(id) ? `${name} · ${scores.get(id)}` : name;
+          label.style.color = color(id);
+          return label;
+        }));
+        lastRoster = rosterKey;
+      }
+      const time = Math.ceil((full?.ticks_remaining ?? 0) / 60);
+      const clock = `${Math.floor(time / 60)}:${String(time % 60).padStart(2, '0')}`;
+      const summary = full?.end_card ? `Round ${frame.round} complete · Next round in ${clock}`
+        : full ? `Round ${frame.round} · ${clock} remaining` : 'Bot view · Live';
+      const message = replay ? `Replay · ${summary}` : summary;
+      if (status.textContent !== message) status.textContent = message;
+    }
+
+    function selectView(view) {
+      source?.close();
+      playback?.abort();
+      context.clearRect(0, 0, canvas.width, canvas.height);
+      players.replaceChildren();
+      lastRoster = '';
+      for (const [name, button] of Object.entries(buttons)) {
+        button.setAttribute('aria-pressed', String(name === view));
+      }
+    }
+
+    function connect(view) {
+      selectView(view);
+      status.textContent = 'Connecting…';
+      source = new EventSource(`/watch/${view}`);
+      source.onmessage = event => draw(JSON.parse(event.data));
+      source.onerror = () => { status.textContent = 'Reconnecting…'; };
+    }
+
+    async function playReplay() {
+      selectView('replay');
+      const controller = new AbortController();
+      playback = controller;
+      status.textContent = 'Loading replay…';
+      try {
+        const response = await fetch('/watch/replay/latest', { signal: controller.signal });
+        if (response.status === 404) {
+          status.textContent = 'A replay will be available after a round completes.';
+          return;
+        }
+        if (!response.ok) throw new Error('Replay request failed');
+
+        let pending = '';
+        let firstTick;
+        let started;
+        for await (const chunk of response.body.pipeThrough(new TextDecoderStream())) {
+          pending += chunk;
+          const lines = pending.split('\n');
+          pending = lines.pop();
+          for (const line of lines) {
+            const frame = JSON.parse(line);
+            firstTick ??= frame.tick;
+            started ??= performance.now();
+            const delay = started + (frame.tick - firstTick) * 1000 / 60 - performance.now();
+            if (delay > 0) await new Promise(resolve => setTimeout(resolve, delay));
+            if (controller.signal.aborted) return;
+            draw(frame, true);
+          }
+        }
+        if (!controller.signal.aborted) status.textContent = 'Replay complete';
+      } catch {
+        if (!controller.signal.aborted) status.textContent = 'Could not play the replay.';
+      }
+    }
+
+    buttons.full.addEventListener('click', () => connect('full'));
+    buttons.bot.addEventListener('click', () => connect('bot'));
+    buttons.replay.addEventListener('click', playReplay);
+    try {
+      const options = await (await fetch('/watch/options')).json();
+      buttons.full.hidden = !options.full_live;
+      connect(options.full_live ? 'full' : 'bot');
+    } catch {
+      connect('bot');
+    }
+  </script>
+</body>
+</html>

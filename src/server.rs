@@ -1,0 +1,306 @@
+use std::{collections::BTreeMap, io, num::NonZeroU16, time::Duration};
+
+use serde::Serialize;
+use tokio::{
+    io::{AsyncReadExt, AsyncWriteExt},
+    net::{TcpListener, TcpStream},
+    sync::mpsc,
+    time::{Instant, MissedTickBehavior, interval, sleep, timeout},
+};
+
+use crate::{
+    arena::{Arena, CAPACITY, SIZE, Trace, Update, Well},
+    bot_protocol::{Command, Event, parse},
+    round_clock::{Phase, TICKS_PER_SECOND},
+    spectator::{Frame, Spectators},
+};
+
+const OUTPUT_LIMIT: usize = 256;
+const MAX_LINE_BYTES: usize = 128;
+const WRITE_TIMEOUT: Duration = Duration::from_secs(2);
+const STARTUP_TIMEOUT: Duration = Duration::from_secs(10);
+const IDLE_TIMEOUT: Duration = Duration::from_secs(300);
+const REMOTE_BURST: usize = 512;
+const REMOTE_REFILL: Duration = Duration::from_millis(50);
+const WELCOME: &[u8] = b"\r\nNeumannWars. Use b 8 or b 9 for bot mode.\r\n> ";
+
+enum Input {
+    Line(u32, u64, Vec<u8>),
+    Closed(u32, u64),
+}
+
+struct Link {
+    generation: u64,
+    version: u32,
+    output: mpsc::Sender<Vec<u8>>,
+    failed: bool,
+}
+
+impl Link {
+    fn send(&mut self, data: Vec<u8>) {
+        if self.output.try_send(data).is_err() {
+            self.failed = true;
+        }
+    }
+
+    fn event(&mut self, event: &Event<'_>) {
+        if self.version != 0
+            && let Some(data) = event.encode(self.version)
+        {
+            self.send(data);
+        }
+    }
+}
+
+#[derive(Serialize)]
+struct PublicPlayer<'a> {
+    id: u32,
+    name: &'a str,
+    position: [f32; 2],
+}
+
+#[derive(Serialize)]
+struct Scene<'a> {
+    size: [f32; 2],
+    players: &'a [PublicPlayer<'a>],
+    traces: &'a [&'a Trace],
+    #[serde(skip_serializing_if = "Option::is_none")]
+    full: Option<FullScene<'a>>,
+}
+
+#[derive(Serialize)]
+struct FullScene<'a> {
+    wells: [Well; 2],
+    shots: Vec<&'a Trace>,
+    scores: Vec<(u32, u32)>,
+    end_card: bool,
+    ticks_remaining: u32,
+}
+
+fn publish(arena: &Arena, spectators: &Spectators) -> serde_json::Result<()> {
+    let players: Vec<_> = arena
+        .players()
+        .map(|player| PublicPlayer {
+            id: player.id,
+            name: &player.name,
+            position: player.position,
+        })
+        .collect();
+    let traces: Vec<_> = arena.traces().collect();
+    let scene = Scene {
+        size: SIZE,
+        players: &players,
+        traces: &traces,
+        full: None,
+    };
+    spectators.publish(
+        Frame {
+            round: arena.clock.round(),
+            tick: arena.tick,
+            scene: Scene {
+                full: Some(FullScene {
+                    wells: arena.wells(),
+                    shots: arena.in_flight().collect(),
+                    scores: arena
+                        .players()
+                        .map(|player| (player.id, player.score))
+                        .collect(),
+                    end_card: arena.clock.phase() == Phase::EndCard,
+                    ticks_remaining: arena.clock.ticks_remaining(),
+                }),
+                ..scene
+            },
+        },
+        Frame {
+            round: arena.clock.round(),
+            tick: arena.tick,
+            scene,
+        },
+    )
+}
+
+/// Run one arena until the listener fails or the caller shuts this task down.
+pub async fn run(
+    listener: TcpListener,
+    spectators: Spectators,
+    play_seconds: NonZeroU16,
+    end_card_seconds: u16,
+) -> io::Result<()> {
+    let mut arena = Arena::new(play_seconds, end_card_seconds);
+    let mut links = BTreeMap::<u32, Link>::new();
+    let (send, mut input) = mpsc::channel(256);
+    let mut generation = 0;
+    let mut ticks = interval(Duration::from_secs_f64(1.0 / f64::from(TICKS_PER_SECOND)));
+    ticks.set_missed_tick_behavior(MissedTickBehavior::Delay);
+    publish(&arena, &spectators)?;
+
+    loop {
+        tokio::select! {
+            _ = ticks.tick() => {
+                // A fixed bound protects the simulation under continuous input.
+                for _ in 0..256 {
+                    let Ok(message) = input.try_recv() else { break };
+                    let (id, received_generation) = match &message {
+                        Input::Line(id, generation, _) | Input::Closed(id, generation) => (*id, *generation),
+                    };
+                    if !links.get(&id).is_some_and(|link| link.generation == received_generation && !link.failed) {
+                        continue;
+                    }
+                    match message {
+                        Input::Closed(..) => leave(&mut arena, &mut links, id),
+                        Input::Line(_, _, line) => process_line(&mut arena, &mut links, id, &line),
+                    }
+                }
+                let failed: Vec<_> = links.iter().filter_map(|(&id, link)| link.failed.then_some(id)).collect();
+                for id in failed {
+                    leave(&mut arena, &mut links, id);
+                }
+                let updates = arena.step();
+                for update in updates {
+                    match update {
+                        Update::Finished(trace) => broadcast(&mut links, &Event::Trace(trace.owner, trace.angle, trace.speed, &trace.points)),
+                        Update::NewRound => {
+                            for player in arena.players() {
+                                broadcast(&mut links, &Event::Position(player.id, player.position));
+                            }
+                        }
+                    }
+                }
+                if arena.tick.is_multiple_of(6) {
+                    publish(&arena, &spectators)?;
+                }
+            }
+            accepted = listener.accept() => {
+                let (socket, peer) = accepted?;
+                let Some(id) = (0..CAPACITY).find(|id| !links.contains_key(id)) else { continue };
+                generation += 1;
+                arena.add_player(id);
+                let position = arena.player(id).unwrap().position;
+                broadcast(&mut links, &Event::Position(id, position));
+                let (tx, rx) = mpsc::channel(OUTPUT_LIMIT);
+                links.insert(id, Link { generation, version: 0, output: tx, failed: false });
+                let send = send.clone();
+                tokio::spawn(async move {
+                    let _ = connection(socket, id, generation, peer.ip().is_loopback(), &send, rx).await;
+                    let _ = send.send(Input::Closed(id, generation)).await;
+                });
+            }
+        }
+    }
+}
+
+fn broadcast(links: &mut BTreeMap<u32, Link>, event: &Event<'_>) {
+    for link in links.values_mut() {
+        link.event(event);
+    }
+}
+
+fn leave(arena: &mut Arena, links: &mut BTreeMap<u32, Link>, id: u32) {
+    links.remove(&id);
+    arena.remove_player(id);
+    broadcast(links, &Event::Leave(id));
+}
+
+fn process_line(arena: &mut Arena, links: &mut BTreeMap<u32, Link>, id: u32, line: &[u8]) {
+    let link = links.get_mut(&id).unwrap();
+    match parse(line) {
+        Some(Command::Name(name)) => arena.player(id).unwrap().name = name.to_owned(),
+        Some(Command::BotMode(version)) => {
+            link.version = if link.version == 0 { version } else { 0 };
+            link.event(&Event::Mode(id));
+            link.event(&Event::Identity(id));
+            for player in arena.players() {
+                link.event(&Event::Position(player.id, player.position));
+            }
+        }
+        Some(Command::Velocity(speed)) => arena.player(id).unwrap().speed = speed.clamp(1.0, 50.0),
+        Some(Command::Aim(angle)) => {
+            let angle = if link.version == 0 {
+                90.0 - angle
+            } else {
+                angle
+            };
+            let angle = if angle > -720.0 && angle < 720.0 {
+                angle
+            } else {
+                0.0
+            };
+            if let Some(speed) = arena.fire(id, angle) {
+                broadcast(links, &Event::Launch(id, angle, speed));
+            }
+        }
+        Some(Command::Energy) => {
+            let energy = arena.player(id).unwrap().energy;
+            if link.version == 0 {
+                link.send(format!("{energy:.0}\r\n").into_bytes());
+            } else {
+                link.event(&Event::Energy(id, energy));
+            }
+        }
+        Some(Command::Clear) => arena.clear_traces(id),
+        Some(Command::Quit) => {
+            leave(arena, links, id);
+            return;
+        }
+        None => {}
+    }
+    let link = links.get_mut(&id).unwrap();
+    if link.version == 0 {
+        link.send(b"> ".to_vec());
+    }
+}
+
+async fn connection(
+    mut socket: TcpStream,
+    id: u32,
+    generation: u64,
+    local: bool,
+    tx: &mpsc::Sender<Input>,
+    mut rx: mpsc::Receiver<Vec<u8>>,
+) -> io::Result<()> {
+    socket.set_nodelay(true)?;
+    let (mut reader, mut writer) = socket.split();
+    timeout(WRITE_TIMEOUT, writer.write_all(WELCOME)).await??;
+    let mut input = [0; 1024];
+    let mut line = Vec::new();
+    let mut budget = REMOTE_BURST;
+    let mut last_refill = Instant::now();
+    let deadline = sleep(STARTUP_TIMEOUT);
+    tokio::pin!(deadline);
+    loop {
+        tokio::select! {
+            _ = &mut deadline => return Ok(()),
+            read = reader.read(&mut input) => {
+                let count = read?;
+                if count == 0 { return Ok(()) }
+                if !local {
+                    let refill = (last_refill.elapsed().as_millis() / REMOTE_REFILL.as_millis())
+                        .min(REMOTE_BURST as u128) as u32;
+                    last_refill += REMOTE_REFILL * refill;
+                    budget = (budget + refill as usize).min(REMOTE_BURST);
+                    let Some(remaining) = budget.checked_sub(count) else { return Ok(()) };
+                    budget = remaining;
+                }
+                for &byte in &input[..count] {
+                    match byte {
+                        b'\r' | b'\n' if line.is_empty() => {}
+                        b'\r' | b'\n' => {
+                            if parse(&line).is_some() {
+                                deadline.as_mut().reset(Instant::now() + IDLE_TIMEOUT);
+                            }
+                            if tx.try_send(Input::Line(id, generation, std::mem::take(&mut line))).is_err() {
+                                return Ok(());
+                            }
+                        }
+                        _ if line.len() == MAX_LINE_BYTES => return Ok(()),
+                        _ => line.push(byte),
+                    }
+                }
+            }
+            outgoing = rx.recv() => {
+                let Some(data) = outgoing else { return Ok(()) };
+                timeout(WRITE_TIMEOUT, writer.write_all(&data)).await??;
+            }
+        }
+    }
+}

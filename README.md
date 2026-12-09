@@ -1,2 +1,29 @@
 # NeumannWars
-NewtonWars Battleground for fully-automated probes.
+
+A headless Rust arena for NewtonWars bots, with a read-only browser viewer. Probes score points by hitting other probes while two moving gravity wells bend their shots. The arena uses original rules and speaks the legacy bot protocol.
+
+## Run locally
+
+```sh
+cargo run --release --locked
+```
+
+Connect bots to `127.0.0.1:3490` and open <http://127.0.0.1:8080/> to watch. The full view shows the wells and active shots. Bot view shows player positions and completed trajectories. Full live viewing is an honor system. Keep the projector view away from bots that are playing.
+
+The default round lasts 300 seconds and the end card lasts 7 seconds. For a short arena with the longer end card, run:
+
+```sh
+cargo run --release --locked -- --round-seconds 60 --end-card-seconds 20
+```
+
+Use `--bot-view-only` to disable the full live endpoint. The **Last round** button plays a full recording after the next round starts. The server keeps the latest recording in memory. Set `--bots` and `--web` to the addresses the host should listen on. Both default to loopback. Run with `--help` for the available settings.
+
+The server supports the legacy v8 and v9 handshakes and gameplay messages used by the target bots. The dimensions, wire coordinates and shot angle convention match those clients. Gravity, collisions, energy and scoring follow the NeumannWars rules. The simulation owns the 60 Hz round clock and sends snapshots to browsers over HTTP server-sent events.
+
+## Verify
+
+```sh
+cargo fmt --all -- --check
+cargo clippy --locked --all-targets -- -D warnings
+cargo test --locked
+```
