@@ -56,3 +56,33 @@ python3 scripts/compare_bot_protocol.py --reference 3490 --candidate 3491
 ```
 
 The probe checks v8 and v9 handshakes, player positions, an energy poll followed by a launch, completed trace delivery to both bots, round rollover, and disconnects. It checks each server independently. The launch direction and trace measurements depend on each arena's geometry.
+
+## Run with the original NewtonWars core
+
+On macOS or Linux, build against the current files in a local NewtonWars
+checkout. This picks up uncommitted changes. The build leaves that checkout
+untouched and uses the upstream MIT license in `legacy/LICENSE`.
+
+```sh
+scripts/build_newtonwars_core.sh ../NewtonWars target/newtonwars-core
+cargo run --release --locked -- --newtonwars-core target/newtonwars-core
+```
+
+Rust binds the bot socket and serves the browser and replays. The original C
+process handles bot connections, physics, and game rules. Bounded snapshots
+cross a private pipe to the viewer. For this backend, the C source controls the
+end-card duration. The local compatibility checkout uses seven seconds.
+The default Docker build still starts the standalone Rust arena. To build
+a container with the original core, pass the sibling checkout as a named
+build context.
+
+```sh
+docker build -f legacy/Dockerfile --build-context newtonwars=../NewtonWars \
+  -t neumannwars:original-core .
+```
+
+To check the C backend and Rust viewer together, run this from NeumannWars.
+
+```sh
+python3 scripts/check_newtonwars_core.py target/release/neumannwars target/newtonwars-core
+```

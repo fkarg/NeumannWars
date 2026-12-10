@@ -1,0 +1,13 @@
+**
+!Dockerfile
+!Cargo.toml
+!Cargo.lock
+!src/
+!src/**
+!web/
+!web/**
+
+!legacy/
+!legacy/**
+!scripts/
+!scripts/build_newtonwars_core.sh
