@@ -42,6 +42,14 @@ cargo clippy --locked --all-targets -- -D warnings
 cargo test --locked
 ```
 
+The Rust motion tests compare position, velocity, and acceleration bits for a
+fixed scene with the original NewtonWars integrator. The arena test also checks
+the published trace after rounding to the bot protocol's coordinates. The
+[fixture generator](scripts/newtonwars_motion_reference.c) pins the C revision
+and uses GCC on Linux ARM64 with floating-point contraction disabled. The Rust
+tests run from the recorded values. The checks cover gravity and shot
+integration. Arena layout, hit handling, and round behavior still differ from
+the original core.
 
 ## Compare the legacy bot protocol
 

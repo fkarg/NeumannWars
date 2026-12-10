@@ -414,12 +414,18 @@ mod tests {
     }
 
     #[test]
-    fn published_flight_matches_a_high_resolution_reference_near_wells() {
+    fn published_flight_matches_newtonwars_motion_at_wire_precision() {
         let mut arena = Arena::new(NonZeroU16::MIN, 7);
-        arena.wells = [[950.0, 565.0], [1100.0, 300.0]].map(|position| Well {
-            position,
-            radius: WELL_RADIUS,
-        });
+        arena.wells = [
+            Well {
+                position: [950.0, 565.0],
+                radius: 28.0,
+            },
+            Well {
+                position: [1100.0, 300.0],
+                radius: 32.0,
+            },
+        ];
         arena.add_player(0);
         let shooter = arena.player(0).unwrap();
         shooter.position = [850.0, 500.0];
@@ -431,24 +437,18 @@ mod tests {
             arena.step();
         }
 
-        // Independent fourth-order Runge–Kutta reference at 1/1024 tick.
-        // Halving its resolution changed the listed positions by under 0.000001.
+        // Reference positions from scripts/newtonwars_motion_reference.c
+        // rounded to the f32 coordinates used by the bot protocol.
         let points = &arena.in_flight().next().unwrap().points;
         assert_eq!(points.len(), 21);
         for (tick, expected) in [
-            (1, [872.758575, 500.405137]),
-            (5, [980.413006, 527.572869]),
-            (10, [1062.641422, 626.906628]),
-            (20, [1141.414489, 782.864189]),
+            (1, [0x445a_0550, 0x43fa_04ff]),
+            (5, [0x4470_97f9, 0x43fb_362a]),
+            (10, [0x4486_4ae0, 0x4400_283e]),
+            (20, [0x44a1_6106, 0x4405_2a40]),
         ] {
-            let [x, y] = points[tick].map(f64::from);
-            let error = (x - expected[0]).hypot(y - expected[1]);
-            assert!(error < 0.02, "tick {tick}: trajectory error {error:.6}");
+            assert_eq!(points[tick].map(f32::to_bits), expected, "tick {tick}");
         }
-        // The fixed 25-step solver also matches an independent implementation
-        // after rounding to the wire precision.
-        let [x, y] = points[20].map(f64::from);
-        assert!((x - 1141.420918).hypot(y - 782.858662) < 0.00015);
     }
 
     #[test]
@@ -464,11 +464,11 @@ mod tests {
         shooter.position = [850.0, 500.0];
         shooter.energy = 60.0;
         shooter.speed = 22.0;
-        let target = [860.7984, 496.13837];
+        let target = [860.8, 496.014];
         arena.player(1).unwrap().position = target;
-        // The chord is 4.053 units from the probe. The curved path comes within 3.947.
+        // The straight chord to the C reference endpoint misses the probe.
         assert!(
-            contact_time([850.0, 500.0], [872.7586, 500.4055], target, PROBE_RADIUS,).is_none()
+            contact_time([850.0, 500.0], [872.0788, 500.0425], target, PROBE_RADIUS,).is_none()
         );
 
         arena.queue_aim(0, 0.0);
@@ -497,7 +497,7 @@ mod tests {
         arena.add_player(0);
         let shooter = arena.player(0).unwrap();
         shooter.position = [910.0, 500.0];
-        shooter.speed = 12.0;
+        shooter.speed = 4.0;
         arena.queue_aim(0, 180.0);
 
         assert!(matches!(
