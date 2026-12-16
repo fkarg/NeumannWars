@@ -136,10 +136,10 @@ async fn stream(State(feed): State<Feed>) -> impl IntoResponse {
 }
 
 #[derive(Serialize)]
-pub(crate) struct PublicPlayer {
-    pub(crate) id: u32,
-    pub(crate) name: String,
-    pub(crate) position: [f32; 2],
+struct PublicPlayer {
+    id: u32,
+    name: String,
+    position: [f32; 2],
 }
 
 #[derive(Serialize)]
@@ -152,22 +152,21 @@ struct Scene<'a> {
 }
 
 #[derive(Serialize)]
-pub(crate) struct FullScene {
-    pub(crate) wells: Vec<Well>,
-    pub(crate) shots: Vec<Trace>,
-    pub(crate) scores: Vec<(u32, u32)>,
-    pub(crate) end_card: bool,
-    pub(crate) ticks_remaining: u32,
+struct FullScene {
+    wells: Vec<Well>,
+    shots: Vec<Trace>,
+    scores: Vec<(u32, u32)>,
+    end_card: bool,
+    ticks_remaining: u32,
 }
 
-pub(crate) struct Snapshot {
-    pub(crate) round: u64,
-    pub(crate) tick: u64,
-    pub(crate) size: [f32; 2],
-    pub(crate) final_frame: bool,
-    pub(crate) players: Vec<PublicPlayer>,
-    pub(crate) traces: Vec<Trace>,
-    pub(crate) full: FullScene,
+struct Snapshot {
+    round: u64,
+    tick: u64,
+    final_frame: bool,
+    players: Vec<PublicPlayer>,
+    traces: Vec<Trace>,
+    full: FullScene,
 }
 
 impl Snapshot {
@@ -175,14 +174,13 @@ impl Snapshot {
         let Self {
             round,
             tick,
-            size,
             final_frame,
             players,
             traces,
             full,
         } = self;
         let scene = Scene {
-            size: *size,
+            size: SIZE,
             players,
             traces,
             full: None,
@@ -215,12 +213,6 @@ pub(crate) struct Publisher {
 }
 
 impl Publisher {
-    pub fn submit(&self, snapshot: Snapshot) {
-        if snapshot.final_frame || self.frames.capacity() > 1 {
-            let _ = self.frames.try_send(snapshot);
-        }
-    }
-
     pub fn capture(&self, arena: &Arena, final_frame: bool) {
         // This is a single-producer queue. Ordinary frames leave room for the
         // final frame, and the arena never waits for the encoder.
@@ -230,7 +222,6 @@ impl Publisher {
         let _ = self.frames.try_send(Snapshot {
             round: arena.clock.round(),
             tick: arena.tick,
-            size: SIZE,
             final_frame,
             players: arena
                 .players()

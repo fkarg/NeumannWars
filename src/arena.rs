@@ -417,7 +417,7 @@ mod tests {
             arena.step();
         }
 
-        // Reference positions from scripts/newtonwars_motion_reference.c
+        // Reference positions from NewtonWars da43e8f with -ffp-contract=off,
         // rounded to the f32 coordinates used by the bot protocol.
         let points = &arena.in_flight().next().unwrap().points;
         assert_eq!(points.len(), 21);

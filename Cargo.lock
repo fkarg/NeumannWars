@@ -292,7 +292,6 @@ dependencies = [
  "axum",
  "flate2",
  "http-body-util",
- "libc",
  "rand",
  "serde",
  "serde_json",
