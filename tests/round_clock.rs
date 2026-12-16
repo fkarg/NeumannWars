@@ -4,9 +4,9 @@ use neumannwars::round_clock::{DEFAULT_END_CARD_SECONDS, Phase, RoundClock};
 
 #[test]
 fn the_end_card_uses_the_configured_duration_between_rounds() {
-    assert_eq!(DEFAULT_END_CARD_SECONDS, 7);
+    assert_eq!(DEFAULT_END_CARD_SECONDS, 10);
 
-    for (seconds, ticks) in [(DEFAULT_END_CARD_SECONDS, 420), (20, 1200)] {
+    for (seconds, ticks) in [(DEFAULT_END_CARD_SECONDS, 600), (20, 1200)] {
         let mut clock = RoundClock::new(NonZeroU16::MIN, seconds);
         for _ in 0..59 {
             clock.step();

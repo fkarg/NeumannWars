@@ -1,6 +1,6 @@
 # NeumannWars
 
-A headless Rust arena for NewtonWars bots, with a read-only browser viewer. Probes score points by hitting other probes while two gravity wells bend their shots. The wells stay fixed through a round, and the next round gets a fresh layout. Hit probes switch launch berths and restart with their initial energy. A returning shot can hit its launcher after clearing it, without awarding a point. The arena uses original rules and speaks the legacy bot protocol.
+A headless Rust arena for NewtonWars bots, with a separate read-only browser viewer. Each round generates 24 planets. Players spawn in a common gravitational potential range, at least 208 units apart. The server sends bots the planet layout on connection and at round changes.
 
 ## Run locally
 
@@ -10,7 +10,7 @@ cargo run --release --locked
 
 Connect bots to `127.0.0.1:3490` and open <http://127.0.0.1:8080/> to watch. The full view shows the wells and active shots. Bot view shows player positions and completed trajectories. Full live viewing is an honor system. Keep the projector view away from bots that are playing.
 
-The default round lasts 300 seconds and the end card lasts 7 seconds. Bots can launch shots and spend energy during the end card. Flight pauses and the next round clears outstanding shots. For a short arena with the longer end card, run:
+The default round lasts 300 seconds and the end card lasts 10 seconds. Bots can launch shots and spend energy during the end card. Flight pauses and the next round clears outstanding shots. For a short arena with the longer end card, run:
 
 ```sh
 cargo run --release --locked -- --round-seconds 60 --end-card-seconds 20
@@ -18,7 +18,17 @@ cargo run --release --locked -- --round-seconds 60 --end-card-seconds 20
 
 Use `--bot-view-only` to disable the full live endpoint. The **Last round** button plays a full recording as soon as the round ends. The server keeps the latest recording in memory. Set `--bots` and `--web` to the addresses the host should listen on. Both default to loopback. Run with `--help` for the available settings.
 
-The server supports the legacy v8 and v9 handshakes and gameplay messages used by the target bots. Remote connections have a 512-byte input budget that refills by one byte every three network ticks. The dimensions, wire coordinates and shot angle convention match those clients. Shots can travel up to 500 units beyond the visible board, and traces can contain up to 2,000 points. Each probe rotates through 16 shot slots. Reusing an occupied slot replaces the shot still in flight. Probes start at 20 energy and refill 2 per second up to 200.01, including during the end card. Hitting another probe grants half its energy before it respawns. Gravity strength, the layout and scoring follow the NeumannWars rules. Shots use 25 integration steps per tick and record one point at the end of each tick or at contact. The simulation owns the 60 Hz round clock. A separate worker encodes snapshots for the browser streams and replay recorder. A short stall can trigger up to five ticks of catch-up. A longer backlog is discarded.
+## Bot connections and game rules
+
+The server supports the legacy v8 and v9 handshakes and gameplay messages. Each connection, including loopback, has a separate 512-byte input budget that refills by one byte every three network ticks. Exceeding it disconnects only that bot. The server reads up to 128 bytes per bot each tick.
+
+Probes start at 20 energy and refill 2 per second up to 200.01, including during the end card. Hitting another probe grants half its energy before it respawns. A hit normally earns one point. Whenever the remaining tick count is divisible by 64, the server marks the highest scorers with the fewest deaths. Hitting a marked player earns an extra point. Players with zero points and zero deaths are never marked. Hitting yourself counts as a death without awarding points.
+
+Each probe rotates through 16 shot slots. Reusing an occupied slot replaces the shot still in flight. After a hit the victim respawns with 20 energy and releases ten debris flights from the old position. These use the same shot slots and can score.
+
+Shots can travel up to 500 units beyond the visible board. Traces hold up to 2,000 points. Shots use 25 integration steps per tick and record one point at the end of each tick or at the first integration sample inside a target.
+
+The simulation owns the 60 Hz round clock. A separate worker encodes snapshots for the browser streams and replay recorder. A short stall can trigger up to five ticks of catch-up. A longer backlog is discarded.
 
 ## Host an arena
 
@@ -47,13 +57,19 @@ fixed scene with the original NewtonWars integrator. The arena test also checks
 the published trace after rounding to the bot protocol's coordinates. The
 [fixture generator](scripts/newtonwars_motion_reference.c) pins the C revision
 and uses GCC on Linux ARM64 with floating-point contraction disabled. The Rust
-tests run from the recorded values. The checks cover gravity and shot
-integration. Arena layout, hit handling, and round behavior still differ from
-the original core.
+tests run from the recorded values. Other tests cover layout constraints, impact coordinates, debris, bonus scoring,
+round transitions and TCP message order.
+
+The Rust server uses its own random generator. Layouts and debris angles differ
+between runs. Debris inherits the last acceleration of a reused slot. Rust uses
+zero for a fresh slot where C leaves the value uninitialized. If a crowded map
+has no valid spawn after random sampling and a grid search, Rust preserves
+clearance and picks the closest sampled potential. The server supports multiple
+bots behind one IP and omits local C administration commands.
 
 ## Compare the legacy bot protocol
 
-Start an empty NewtonWars instance on localhost port 3490. Use `-roundtime 4` for a short reference round. Start NeumannWars on a different port, then run the probe from another terminal.
+Start an empty NewtonWars instance on localhost port 3490. Use `-roundtime 4 -sendplanets 1` for a short reference round with planet broadcasts. Start NeumannWars on a different port, then run the probe from another terminal.
 
 ```sh
 cargo run --release --locked -- --bots 127.0.0.1:3491 --round-seconds 4
@@ -63,7 +79,7 @@ cargo run --release --locked -- --bots 127.0.0.1:3491 --round-seconds 4
 python3 scripts/compare_bot_protocol.py --reference 3490 --candidate 3491
 ```
 
-The probe checks v8 and v9 handshakes, player positions, an energy poll followed by a launch, completed trace delivery to both bots, round rollover, and disconnects. It checks each server independently. The launch direction and trace measurements depend on each arena's geometry.
+The probe checks v8 and v9 handshakes, planet data, player positions, an energy poll followed by a launch, completed trace delivery to both bots, round rollover, disconnects, and commands spanning two reads. It checks each server independently. The launch direction and trace measurements depend on each arena's geometry.
 
 ## Run with the original NewtonWars core
 

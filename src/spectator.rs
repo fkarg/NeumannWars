@@ -237,7 +237,7 @@ impl Publisher {
                 .map(|player| PublicPlayer {
                     id: player.id,
                     name: player.name.clone(),
-                    position: player.position,
+                    position: player.position.map(|x| x as f32),
                 })
                 .collect(),
             traces: arena.traces().cloned().collect(),
@@ -293,6 +293,7 @@ mod tests {
         let mut arena = Arena::new(NonZeroU16::MIN, 0);
         arena.add_player(0);
         arena.player(0).unwrap().score = 317;
+        arena.player(0).unwrap().speed = 0.0;
         arena.queue_aim(0, 0.0);
         arena.step();
         publisher.capture(&arena, false);
@@ -321,6 +322,6 @@ mod tests {
             serde_json::json!([[0, 317]])
         );
         assert_eq!(full["scene"]["full"]["shots"].as_array().unwrap().len(), 1);
-        assert_eq!(full["scene"]["full"]["wells"].as_array().unwrap().len(), 2);
+        assert_eq!(full["scene"]["full"]["wells"].as_array().unwrap().len(), 24);
     }
 }

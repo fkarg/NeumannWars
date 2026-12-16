@@ -110,8 +110,8 @@ fn snapshot(source: &mut &[u8]) -> io::Result<Snapshot> {
     let mut wells = Vec::with_capacity(well_count);
     for _ in 0..well_count {
         wells.push(Well {
-            position: point(source)?,
-            radius: decimal(source)?,
+            position: point(source)?.map(f64::from),
+            radius: f64::from(decimal(source)?),
         });
     }
 

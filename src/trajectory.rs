@@ -5,19 +5,24 @@ const DT: f64 = 1.0 / SUBSTEPS_PER_TICK as f64;
 
 #[derive(Clone, Copy, Serialize)]
 pub struct Well {
-    pub position: [f32; 2],
-    pub radius: f32,
+    pub position: [f64; 2],
+    pub radius: f64,
+}
+
+impl Well {
+    pub fn mass(&self) -> f64 {
+        self.radius * self.radius * self.radius / 10.0
+    }
 }
 
 pub(crate) struct Motion {
     position: [f64; 2],
     velocity: [f64; 2],
-    acceleration: [f64; 2],
+    pub(crate) acceleration: [f64; 2],
 }
 
 impl Motion {
-    pub fn new(position: [f32; 2], velocity: [f64; 2], wells: &[Well]) -> Self {
-        let position = position.map(f64::from);
+    pub fn new(position: [f64; 2], velocity: [f64; 2], wells: &[Well]) -> Self {
         Self {
             position,
             velocity,
@@ -50,12 +55,10 @@ impl Motion {
 fn acceleration(position: [f64; 2], wells: &[Well]) -> [f64; 2] {
     let mut field = [0.0, 0.0];
     for well in wells {
-        let dx = f64::from(well.position[0]) - position[0];
-        let dy = f64::from(well.position[1]) - position[1];
+        let dx = well.position[0] - position[0];
+        let dy = well.position[1] - position[1];
         let distance = (dx * dx + dy * dy).sqrt();
-        let radius = f64::from(well.radius);
-        let mass = radius * radius * radius / 10.0;
-        let strength = mass / (distance * distance);
+        let strength = well.mass() / (distance * distance);
         // NewtonWars normalizes the displacement before scaling it.
         field[0] += (dx / distance) * strength;
         field[1] += (dy / distance) * strength;

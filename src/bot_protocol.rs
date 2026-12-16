@@ -1,3 +1,5 @@
+use crate::arena::Well;
+
 const DEFAULT_BOT_VERSION: u32 = 4;
 
 #[derive(Debug, PartialEq)]
@@ -6,6 +8,8 @@ pub enum Command<'a> {
     BotMode(u32),
     Velocity(f64),
     Aim(f64),
+    Color,
+    Echo,
     Energy,
     Clear,
     Quit,
@@ -20,6 +24,8 @@ pub fn parse(line: &[u8]) -> Option<Command<'_>> {
     let line = std::str::from_utf8(line).ok()?.trim_ascii();
     match line {
         "b" => Some(Command::BotMode(DEFAULT_BOT_VERSION)),
+        "g" => Some(Command::Color),
+        "e" => Some(Command::Echo),
         "u" => Some(Command::Energy),
         "c" => Some(Command::Clear),
         "q" => Some(Command::Quit),
@@ -44,6 +50,7 @@ pub fn parse(line: &[u8]) -> Option<Command<'_>> {
 pub enum Event<'a> {
     Mode(u32),
     Identity(u32),
+    Planets(&'a [Well]),
     Position(u32, [f32; 2]),
     Leave(u32),
     Energy(u32, f64),
@@ -56,6 +63,7 @@ impl Event<'_> {
     pub fn encode(&self, version: u32) -> Option<Vec<u8>> {
         let (message, player) = match *self {
             Self::Identity(player) => (1_u32, player),
+            Self::Planets(wells) => (9, u32::try_from(wells.len()).ok()?),
             Self::Leave(player) => (2, player),
             Self::Position(player, _) => (3, player),
             Self::Trace(player, _, _, _) if version < 6 => (4, player),
@@ -70,6 +78,16 @@ impl Event<'_> {
 
         match *self {
             Self::Identity(_) | Self::Leave(_) => {}
+            Self::Planets(wells) => {
+                // Message 9 carries the record size in bytes and four doubles per planet.
+                bytes.extend(32_u32.to_le_bytes());
+                for well in wells {
+                    let [x, y] = well.position;
+                    for value in [x, y, well.radius, well.mass()] {
+                        bytes.extend(value.to_le_bytes());
+                    }
+                }
+            }
             Self::Position(_, [x, y]) => {
                 bytes.extend(x.to_le_bytes());
                 bytes.extend(y.to_le_bytes());

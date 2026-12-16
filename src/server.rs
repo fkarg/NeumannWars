@@ -1,26 +1,16 @@
-use std::{
-    collections::BTreeMap,
-    io,
-    net::{IpAddr, Ipv4Addr, Ipv6Addr},
-    num::NonZeroU16,
-    sync::{
-        Arc,
-        atomic::{AtomicU64, Ordering},
-    },
-    time::Duration,
-};
+use std::{collections::BTreeMap, io, num::NonZeroU16, time::Duration};
 
 use tokio::{
-    io::{AsyncReadExt, AsyncWriteExt},
-    net::{TcpListener, TcpStream},
+    io::AsyncWriteExt,
+    net::{TcpListener, TcpStream, tcp::OwnedReadHalf},
     sync::mpsc,
-    time::{Instant, sleep, sleep_until, timeout},
+    time::{Instant, sleep_until, timeout},
 };
 
 use crate::{
     arena::{Arena, CAPACITY, Update},
     bot_protocol::{Command, Event, parse},
-    round_clock::TICKS_PER_SECOND,
+    round_clock::{Phase, TICKS_PER_SECOND},
     spectator::Spectators,
 };
 
@@ -29,13 +19,11 @@ const MAX_CATCH_UP_TICKS: u32 = 5;
 
 const OUTPUT_LIMIT: usize = 256;
 const MAX_READ_BYTES: usize = 128;
-const MAX_INPUTS_PER_TICK: usize = 256;
 const MAX_LINE_BYTES: usize = 126;
 const WRITE_TIMEOUT: Duration = Duration::from_secs(2);
-const STARTUP_TIMEOUT: Duration = Duration::from_secs(10);
-const IDLE_TIMEOUT: Duration = Duration::from_secs(300);
-const REMOTE_BURST: usize = 512;
-const REMOTE_TICKS_PER_BYTE: u64 = 3;
+const IDLE_TICKS: u32 = 300 * TICKS_PER_SECOND;
+const INPUT_BURST: usize = 512;
+const TICKS_PER_BYTE: u64 = 3;
 const WELCOME: &[u8] = b"\r\nNeumannWars. Use b 8 or b 9 for bot mode.\r\n> ";
 
 struct TickSchedule {
@@ -62,24 +50,24 @@ impl TickSchedule {
     }
 }
 
-struct RemoteBudget {
+struct InputBudget {
     available: usize,
     last_refill: u64,
 }
 
-impl RemoteBudget {
+impl InputBudget {
     fn new(network_tick: u64) -> Self {
         Self {
-            available: REMOTE_BURST,
-            last_refill: network_tick / REMOTE_TICKS_PER_BYTE,
+            available: INPUT_BURST,
+            last_refill: network_tick / TICKS_PER_BYTE,
         }
     }
 
     fn charge(&mut self, network_tick: u64, bytes: usize) -> bool {
-        let refill = network_tick / REMOTE_TICKS_PER_BYTE;
-        let granted = (refill - self.last_refill).min(REMOTE_BURST as u64) as usize;
+        let refill = network_tick / TICKS_PER_BYTE;
+        let granted = (refill - self.last_refill).min(INPUT_BURST as u64) as usize;
         self.last_refill = refill;
-        self.available = (self.available + granted).min(REMOTE_BURST);
+        self.available = (self.available + granted).min(INPUT_BURST);
         let Some(remaining) = self.available.checked_sub(bytes) else {
             return false;
         };
@@ -88,19 +76,74 @@ impl RemoteBudget {
     }
 }
 
-enum Input {
-    Lines(u32, u64, Vec<Vec<u8>>),
-    Closed(u32, u64),
-}
-
 struct Link {
-    generation: u64,
+    reader: OwnedReadHalf,
+    partial: Vec<u8>,
+    budget: InputBudget,
     version: u32,
+    echo: bool,
+    idle_ticks: u32,
     output: mpsc::Sender<Vec<u8>>,
     failed: bool,
 }
 
 impl Link {
+    fn new(socket: TcpStream, budget: InputBudget) -> io::Result<Self> {
+        socket.set_nodelay(true)?;
+        let (reader, mut writer) = socket.into_split();
+        let (output, mut outgoing) = mpsc::channel::<Vec<u8>>(OUTPUT_LIMIT);
+        tokio::spawn(async move {
+            while let Some(data) = outgoing.recv().await {
+                if !matches!(
+                    timeout(WRITE_TIMEOUT, writer.write_all(&data)).await,
+                    Ok(Ok(()))
+                ) {
+                    break;
+                }
+            }
+        });
+        let mut link = Self {
+            reader,
+            partial: Vec::new(),
+            budget,
+            version: 0,
+            echo: false,
+            idle_ticks: 0,
+            output,
+            failed: false,
+        };
+        link.send(WELCOME.to_vec());
+        Ok(link)
+    }
+
+    fn read_tick(&mut self, tick: u64, playing: bool) -> Vec<Vec<u8>> {
+        if self.failed || self.output.is_closed() {
+            self.failed = true;
+            return Vec::new();
+        }
+        let mut bytes = [0; MAX_READ_BYTES];
+        let count = match self.reader.try_read(&mut bytes) {
+            Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                if playing {
+                    self.idle_ticks += 1;
+                    self.failed = self.idle_ticks >= IDLE_TICKS;
+                }
+                return Vec::new();
+            }
+            Ok(0) | Err(_) => {
+                self.failed = true;
+                return Vec::new();
+            }
+            Ok(count) => count,
+        };
+        if !self.budget.charge(tick, count) {
+            self.failed = true;
+            return Vec::new();
+        }
+        self.idle_ticks = 0;
+        parse_read(&bytes[..count], &mut self.partial)
+    }
+
     fn send(&mut self, data: Vec<u8>) {
         if self.output.try_send(data).is_err() {
             self.failed = true;
@@ -125,9 +168,7 @@ pub async fn run(
 ) -> io::Result<()> {
     let mut arena = Arena::new(play_seconds, end_card_seconds);
     let mut links = BTreeMap::<u32, Link>::new();
-    let (send, mut input) = mpsc::channel(256);
-    let mut generation = 0;
-    let network_ticks = Arc::new(AtomicU64::new(0));
+    let mut network_tick = 0;
     let mut ticks = TickSchedule::new(Instant::now());
     let publisher = spectators.publisher()?;
     publisher.capture(&arena, false);
@@ -136,35 +177,24 @@ pub async fn run(
         tokio::select! {
             _ = sleep_until(ticks.next) => {
                 for _ in 0..ticks.take_due(Instant::now()) {
-                    // Count ticks the server actually runs, across all rounds.
-                    network_ticks.fetch_add(1, Ordering::Relaxed);
-                    // Finish each read together. At most one bounded batch crosses the limit.
-                    let mut remaining = MAX_INPUTS_PER_TICK;
-                    while remaining > 0 {
-                        let Ok(message) = input.try_recv() else { break };
-                        let (id, received_generation, count) = match &message {
-                            Input::Lines(id, generation, lines) => (*id, *generation, lines.len()),
-                            Input::Closed(id, generation) => (*id, *generation, 1),
-                        };
-                        remaining = remaining.saturating_sub(count);
-                        if !links.get(&id).is_some_and(|link| link.generation == received_generation && !link.failed) {
+                    network_tick += 1;
+                    // One bounded, nonblocking read per slot. A second batch
+                    // must not replace the first aim before this step fires it.
+                    for id in 0..CAPACITY {
+                        let Some(link) = links.get_mut(&id) else { continue };
+                        let lines = link.read_tick(network_tick, arena.clock.phase() == Phase::Playing);
+                        if link.failed {
+                            leave(&mut arena, &mut links, id);
                             continue;
                         }
-                        match message {
-                            Input::Closed(..) => leave(&mut arena, &mut links, id),
-                            Input::Lines(_, _, lines) => {
-                                for line in lines {
-                                    process_line(&mut arena, &mut links, id, &line);
-                                    if !links.get(&id).is_some_and(|link| !link.failed) {
-                                        break;
-                                    }
-                                }
+                        for line in lines {
+                            process_line(&mut arena, &mut links, id, &line);
+                            let Some(link) = links.get(&id) else { break };
+                            if link.failed {
+                                leave(&mut arena, &mut links, id);
+                                break;
                             }
                         }
-                    }
-                    let failed: Vec<_> = links.iter().filter_map(|(&id, link)| link.failed.then_some(id)).collect();
-                    for id in failed {
-                        leave(&mut arena, &mut links, id);
                     }
                     let updates = arena.step_with_round_end(|arena| publisher.capture(arena, true));
                     for update in updates {
@@ -176,31 +206,17 @@ pub async fn run(
                 }
             }
             accepted = listener.accept() => {
-                let (socket, peer) = accepted?;
+                let (socket, _) = accepted?;
                 let Some(id) = (0..CAPACITY).find(|id| !links.contains_key(id)) else { continue };
-                generation += 1;
+                let budget = InputBudget::new(network_tick);
+                let Ok(link) = Link::new(socket, budget) else { continue };
                 arena.add_player(id);
-                let position = arena.player(id).unwrap().position;
+                let position = arena.player(id).unwrap().position.map(|x| x as f32);
                 broadcast(&mut links, &Event::Position(id, position));
-                let (tx, rx) = mpsc::channel(OUTPUT_LIMIT);
-                links.insert(id, Link { generation, version: 0, output: tx, failed: false });
-                let send = send.clone();
-                let network_ticks = Arc::clone(&network_ticks);
-                tokio::spawn(async move {
-                    let remote_ticks = (!is_local_peer(peer.ip())).then_some(network_ticks.as_ref());
-                    let _ = connection(socket, id, generation, remote_ticks, &send, rx).await;
-                    let _ = send.send(Input::Closed(id, generation)).await;
-                });
+                links.insert(id, link);
             }
         }
     }
-}
-
-fn is_local_peer(ip: IpAddr) -> bool {
-    matches!(
-        ip.to_canonical(),
-        IpAddr::V4(Ipv4Addr::LOCALHOST) | IpAddr::V6(Ipv6Addr::LOCALHOST)
-    )
 }
 
 fn broadcast_update(arena: &Arena, links: &mut BTreeMap<u32, Link>, update: Update) {
@@ -223,7 +239,15 @@ fn broadcast_update(arena: &Arena, links: &mut BTreeMap<u32, Link>, update: Upda
         }
         Update::NewRound => {
             for player in arena.players() {
-                broadcast(links, &Event::Position(player.id, player.position));
+                broadcast(
+                    links,
+                    &Event::Position(player.id, player.position.map(|x| x as f32)),
+                );
+                // Rollover interleaves each slot's own planet frame with the roster.
+                links
+                    .get_mut(&player.id)
+                    .unwrap()
+                    .event(&Event::Planets(arena.wells()));
             }
         }
     }
@@ -243,14 +267,43 @@ fn leave(arena: &mut Arena, links: &mut BTreeMap<u32, Link>, id: u32) {
 
 fn process_line(arena: &mut Arena, links: &mut BTreeMap<u32, Link>, id: u32, line: &[u8]) {
     let link = links.get_mut(&id).unwrap();
+    if link.echo {
+        let mut echoed = line.to_vec();
+        echoed.extend(b"\r\n");
+        link.send(echoed);
+    }
     match parse(line) {
+        Some(Command::Echo) => link.echo = !link.echo,
+        Some(Command::Color) => {
+            // Legacy slot colors returned by g, independent of the spectator theme.
+            const COLORS: [[u8; 3]; CAPACITY as usize] = [
+                [255, 51, 51],
+                [255, 255, 51],
+                [51, 255, 51],
+                [51, 255, 255],
+                [51, 51, 255],
+                [255, 51, 255],
+                [255, 153, 51],
+                [153, 255, 51],
+                [51, 255, 153],
+                [51, 153, 255],
+                [153, 51, 255],
+                [255, 51, 153],
+            ];
+            let [r, g, b] = COLORS[id as usize];
+            link.send(format!("{r:3} {g:3} {b:3}\n").into_bytes());
+        }
         Some(Command::Name(name)) => arena.player(id).unwrap().name = name.to_owned(),
         Some(Command::BotMode(version)) => {
             link.version = if link.version == 0 { version } else { 0 };
             link.event(&Event::Mode(id));
             link.event(&Event::Identity(id));
+            link.event(&Event::Planets(arena.wells()));
             for player in arena.players() {
-                link.event(&Event::Position(player.id, player.position));
+                link.event(&Event::Position(
+                    player.id,
+                    player.position.map(|x| x as f32),
+                ));
             }
         }
         Some(Command::Velocity(speed)) => arena.player(id).unwrap().speed = speed.clamp(0.0, 50.0),
@@ -260,17 +313,12 @@ fn process_line(arena: &mut Arena, links: &mut BTreeMap<u32, Link>, id: u32, lin
             } else {
                 angle
             };
-            let angle = if angle > -720.0 && angle < 720.0 {
-                angle
-            } else {
-                0.0
-            };
             arena.queue_aim(id, angle);
         }
         Some(Command::Energy) => {
             let energy = arena.player(id).unwrap().energy;
             if link.version == 0 {
-                link.send(format!("{energy:.0}\r\n").into_bytes());
+                link.send(format!("{:4}\n", energy as u32).into_bytes());
             } else {
                 link.event(&Event::Energy(id, energy));
             }
@@ -288,62 +336,12 @@ fn process_line(arena: &mut Arena, links: &mut BTreeMap<u32, Link>, id: u32, lin
     }
 }
 
-async fn connection(
-    mut socket: TcpStream,
-    id: u32,
-    generation: u64,
-    remote_ticks: Option<&AtomicU64>,
-    tx: &mpsc::Sender<Input>,
-    mut rx: mpsc::Receiver<Vec<u8>>,
-) -> io::Result<()> {
-    socket.set_nodelay(true)?;
-    let (mut reader, mut writer) = socket.split();
-    timeout(WRITE_TIMEOUT, writer.write_all(WELCOME)).await??;
-    let mut input = [0; MAX_READ_BYTES];
-    let mut line = Vec::new();
-    let mut remote =
-        remote_ticks.map(|ticks| (ticks, RemoteBudget::new(ticks.load(Ordering::Relaxed))));
-    let deadline = sleep(STARTUP_TIMEOUT);
-    tokio::pin!(deadline);
-    loop {
-        tokio::select! {
-            _ = &mut deadline => return Ok(()),
-            read = reader.read(&mut input) => {
-                let count = read?;
-                if count == 0 { return Ok(()) }
-                if let Some((ticks, budget)) = &mut remote
-                    && !budget.charge(ticks.load(Ordering::Relaxed), count)
-                {
-                    return Ok(());
-                }
-                match submit_read(&input[..count], &mut line, id, generation, tx) {
-                    Some(true) => deadline.as_mut().reset(Instant::now() + IDLE_TIMEOUT),
-                    Some(false) => {}
-                    None => return Ok(()),
-                }
-            }
-            outgoing = rx.recv() => {
-                let Some(data) = outgoing else { return Ok(()) };
-                timeout(WRITE_TIMEOUT, writer.write_all(&data)).await??;
-            }
-        }
-    }
-}
-
-fn submit_read(
-    bytes: &[u8],
-    line: &mut Vec<u8>,
-    id: u32,
-    generation: u64,
-    tx: &mpsc::Sender<Input>,
-) -> Option<bool> {
+fn parse_read(bytes: &[u8], line: &mut Vec<u8>) -> Vec<Vec<u8>> {
     let mut lines = Vec::new();
-    let mut recognized = false;
     for &byte in bytes {
         match byte {
             b'\r' | b'\n' if line.is_empty() => {}
             b'\r' | b'\n' => {
-                recognized = recognized || parse(line).is_some();
                 lines.push(std::mem::take(line));
             }
             // Legacy clients retain a printable prefix of each line.
@@ -351,53 +349,26 @@ fn submit_read(
             _ => {}
         }
     }
-    if !lines.is_empty() {
-        tx.try_send(Input::Lines(id, generation, lines)).ok()?;
-    }
-    Some(recognized)
+    lines
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use tokio::io::AsyncReadExt;
 
     #[test]
     fn one_read_submits_complete_lines_together_and_leaves_partial_input_buffered() {
-        // The arena can tick between queue entries. A launch and energy poll
-        // read together must reach it before that tick can execute the launch.
-        let (input, mut commands) = mpsc::channel(1);
+        // A launch and energy poll read together must both reach the
+        // arena before that tick can execute the launch.
         let mut partial = Vec::new();
         assert_eq!(
-            submit_read(b"v 18\r\n30\nu\nn bot", &mut partial, 1, 2, &input),
-            Some(true),
-            "all complete lines from one read must fit in one queue entry"
+            parse_read(b"v 18\r\n30\nu\nn bot", &mut partial),
+            [b"v 18".to_vec(), b"30".to_vec(), b"u".to_vec()]
         );
         assert_eq!(partial, b"n bot");
-        assert!(matches!(
-            commands.try_recv(),
-            Ok(Input::Lines(1, 2, lines)) if lines == [b"v 18".to_vec(), b"30".to_vec(), b"u".to_vec()]
-        ));
-        assert_eq!(submit_read(b"\r\n", &mut partial, 1, 2, &input), Some(true));
-        assert!(matches!(
-            commands.try_recv(),
-            Ok(Input::Lines(1, 2, lines)) if lines == [b"n bot".to_vec()]
-        ));
+        assert_eq!(parse_read(b"\r\n", &mut partial), [b"n bot".to_vec()]);
         assert!(partial.is_empty());
-    }
-
-    #[test]
-    fn only_legacy_localhost_addresses_are_unmetered() {
-        for (address, local) in [
-            ("127.0.0.1", true),
-            ("::ffff:127.0.0.1", true),
-            ("::1", true),
-            ("127.0.0.2", false),
-            ("::ffff:127.0.0.2", false),
-            ("192.0.2.1", false),
-            ("2001:db8::1", false),
-        ] {
-            assert_eq!(is_local_peer(address.parse().unwrap()), local, "{address}");
-        }
     }
 
     #[test]
@@ -425,8 +396,8 @@ mod tests {
     }
 
     #[test]
-    fn remote_budget_refills_on_every_third_shared_tick_up_to_a_burst() {
-        let mut budget = RemoteBudget::new(1);
+    fn input_budget_refills_on_every_third_shared_tick_up_to_a_burst() {
+        let mut budget = InputBudget::new(1);
         assert!(budget.charge(1, 512));
         assert!(!budget.charge(2, 1));
         assert!(budget.charge(3, 1));
@@ -437,38 +408,73 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn remote_socket_replenishes_its_byte_budget_from_network_ticks() {
+    async fn socket_replenishes_its_byte_budget_from_network_ticks() {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let mut client = TcpStream::connect(listener.local_addr().unwrap())
             .await
             .unwrap();
         let (server, _) = listener.accept().await.unwrap();
 
-        let ticks = Arc::new(AtomicU64::new(0));
-        let network_ticks = Arc::clone(&ticks);
-        let (input, mut commands) = mpsc::channel(4);
-        let (_output, output) = mpsc::channel(4);
-        let worker = tokio::spawn(async move {
-            connection(server, 0, 0, Some(&network_ticks), &input, output).await
-        });
-
+        let mut link = Link::new(server, InputBudget::new(0)).unwrap();
         timeout(Duration::from_secs(2), async {
             let mut welcome = vec![0; WELCOME.len()];
             client.read_exact(&mut welcome).await.unwrap();
             let mut burst = vec![b'\n'; 510];
             burst.extend_from_slice(b"u\n");
-            client.write_all(&burst).await.unwrap();
-            assert!(matches!(commands.recv().await, Some(Input::Lines(0, 0, lines)) if lines == [b"u".to_vec()]));
-
             // Refill a complete burst using tick progress, without 25 seconds of waiting.
-            ticks.store(512 * 3, Ordering::Relaxed);
-            client.write_all(&burst).await.unwrap();
-            assert!(matches!(commands.recv().await, Some(Input::Lines(0, 0, lines)) if lines == [b"u".to_vec()]));
+            for tick in [0, 512 * 3] {
+                client.write_all(&burst).await.unwrap();
+                loop {
+                    link.reader.readable().await.unwrap();
+                    let lines = link.read_tick(tick, true);
+                    assert!(!link.failed);
+                    if !lines.is_empty() {
+                        assert_eq!(lines, [b"u".to_vec()]);
+                        break;
+                    }
+                }
+            }
         })
         .await
         .unwrap();
-        worker.abort();
     }
+
+    #[tokio::test]
+    async fn idle_limit_counts_playing_ticks_since_the_last_received_byte() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut client = TcpStream::connect(listener.local_addr().unwrap())
+            .await
+            .unwrap();
+        let (server, _) = listener.accept().await.unwrap();
+        let mut link = Link::new(server, InputBudget::new(0)).unwrap();
+
+        link.idle_ticks = IDLE_TICKS - 1;
+        client.write_all(b"v").await.unwrap();
+        // Confirm the partial command has arrived before testing the last
+        // tick. A readiness notification alone can still yield WouldBlock.
+        let mut pending = [0; 1];
+        timeout(Duration::from_secs(2), link.reader.peek(&mut pending))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(&pending, b"v");
+        assert!(link.read_tick(18_000, true).is_empty());
+        assert_eq!(
+            link.idle_ticks, 0,
+            "an incomplete command still counts as activity"
+        );
+        for tick in 18_001..36_000 {
+            link.read_tick(tick, true);
+        }
+        link.read_tick(36_000, false);
+        assert!(!link.failed, "idle timeout must pause during the end card");
+        link.read_tick(36_001, true);
+        assert!(
+            link.failed,
+            "idle timeout should fire on the last playing tick"
+        );
+    }
+
     #[tokio::test]
     async fn a_hit_writes_the_finished_trace_before_the_targets_new_position() {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -477,33 +483,24 @@ mod tests {
             .unwrap();
         let (server, _) = listener.accept().await.unwrap();
 
-        let (input, _commands) = mpsc::channel(4);
-        let (output, outgoing) = mpsc::channel(4);
-        let worker =
-            tokio::spawn(async move { connection(server, 0, 0, None, &input, outgoing).await });
-        let mut links = BTreeMap::from([(
-            0,
-            Link {
-                generation: 0,
-                version: 9,
-                output,
-                failed: false,
-            },
-        )]);
+        let mut link = Link::new(server, InputBudget::new(0)).unwrap();
+        link.version = 9;
+        let mut links = BTreeMap::from([(0, link)]);
         let mut arena = Arena::new(NonZeroU16::MIN, 7);
         arena.add_player(0);
         arena.add_player(1);
         let shooter = arena.player(0).unwrap();
-        shooter.position = [100.0, 100.0];
+        // Keep this test lane clear of every randomized planet.
+        shooter.position = [100.0, -100.0];
         shooter.energy = 60.0;
         shooter.speed = 50.0;
-        arena.player(1).unwrap().position = [120.0, 100.0];
+        arena.player(1).unwrap().position = [120.0, -100.0];
         arena.queue_aim(0, 0.0);
 
         for update in arena.step() {
             broadcast_update(&arena, &mut links, update);
         }
-        let moved_to = arena.player(1).unwrap().position;
+        let moved_to = arena.player(1).unwrap().position.map(|x| x as f32);
 
         timeout(Duration::from_secs(2), async {
             let mut welcome = vec![0; WELCOME.len()];
@@ -518,10 +515,16 @@ mod tests {
             assert_eq!(client.read_f64_le().await.unwrap(), 50.0);
             assert_eq!(client.read_u32_le().await.unwrap(), 2);
             assert_eq!(client.read_f32_le().await.unwrap(), 100.0);
-            assert_eq!(client.read_f32_le().await.unwrap(), 100.0);
+            assert_eq!(client.read_f32_le().await.unwrap(), -100.0);
             let x = client.read_f32_le().await.unwrap();
             let y = client.read_f32_le().await.unwrap();
-            assert!((f64::from(x) - 120.0).hypot(f64::from(y) - 100.0) <= 4.0);
+            assert!((f64::from(x) - 120.0).hypot(f64::from(y) + 100.0) <= 4.0);
+            for _ in 0..10 {
+                assert_eq!(client.read_u32_le().await.unwrap(), 5);
+                assert_eq!(client.read_u32_le().await.unwrap(), 1);
+                assert!((0.0..=360.0).contains(&client.read_f64_le().await.unwrap()));
+                assert_eq!(client.read_f64_le().await.unwrap(), 3.0);
+            }
             assert_eq!(client.read_u32_le().await.unwrap(), 3);
             assert_eq!(client.read_u32_le().await.unwrap(), 1);
             assert_eq!(
@@ -531,10 +534,9 @@ mod tests {
                 ],
                 moved_to
             );
-            assert_ne!(moved_to, [120.0, 100.0]);
+            assert_ne!(moved_to, [120.0, -100.0]);
         })
         .await
         .unwrap();
-        worker.abort();
     }
 }

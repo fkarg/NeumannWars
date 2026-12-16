@@ -1,7 +1,7 @@
 use std::num::NonZeroU16;
 
 pub const TICKS_PER_SECOND: u32 = 60;
-pub const DEFAULT_END_CARD_SECONDS: u16 = 7;
+pub const DEFAULT_END_CARD_SECONDS: u16 = 10;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Phase {

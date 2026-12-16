@@ -34,6 +34,15 @@ def packet(reader):
         payload = unpack("I")
     elif kind == 8:
         payload = unpack("d")
+    elif kind == 9:
+        size, = unpack("I")
+        if player != 24 or size != 32:
+            raise ValueError(f"invalid planet count {player} or record size {size}")
+        payload = [unpack("dddd") for _ in range(player)]
+        for x, y, radius, mass in payload:
+            if not (20 <= radius <= 40 and mass == radius * radius * radius / 10
+                    and radius <= x <= 1885.62 - radius and radius <= y <= 1060.67 - radius):
+                raise ValueError("invalid planet data")
     else:
         raise ValueError(f"unexpected message {kind} for slot {player}")
     return kind, player, payload
@@ -74,6 +83,8 @@ def session(port):
         v8, packets8 = connect("WireEight", 8)
         expect(packet(packets8) == (7, 0, (3,)), "v8 game mode must precede identity")
         expect(packet(packets8) == (1, 0, ()), "v8 identity mismatch")
+        planets = packet(packets8)
+        expect(planets[:2] == (9, 24), "v8 missing planet data")
         start = packet(packets8)
         expect(start[:2] == (3, 0), "v8 should receive own initial position")
         x, y = start[2]
@@ -83,6 +94,7 @@ def session(port):
             packet(packets9) == (1, 1, ()),
             "v9 identity must arrive without game mode first",
         )
+        expect(packet(packets9) == planets, "v9 received different planets")
         expect(packet(packets9) == start, "v9 first roster position differs")
         newcomer = packet(packets9)
         expect(newcomer[:2] == (3, 1), "v9 should receive own initial position")
@@ -101,14 +113,19 @@ def session(port):
         expect(packet(packets8) == launch, "v8 launch mismatch")
         expect(packet(packets9) == launch, "v9 launch mismatch")
         v8.sendall(b"u\n")
+        # A nearby planet can end a shot before the energy poll arrives.
+        finish = None
         energy = packet(packets8)
+        if energy[:2] == (6, 0):
+            finish = energy
+            energy = packet(packets8)
         expect(energy[:2] == (8, 0), "energy poll after launch mismatch")
         spent = before - energy[2][0]
         expect(
             17.5 <= spent <= 18.0, f"shot cost outside expected interval: {spent:.4f}"
         )
 
-        finish = packet(packets8)
+        finish = finish or packet(packets8)
         expect(
             finish[:2] == (6, 0), f"expected finished trace, got message {finish[:2]}"
         )
@@ -119,36 +136,53 @@ def session(port):
         expect(points[0] == start[2], "trace should begin at the shooter's position")
         expect(packet(packets9) == finish, "clients received different finished traces")
 
-        moved = []
-        while len(moved) < 2:
+        # A hit can cause a position broadcast ahead of rollover. The planet
+        # frame always follows its recipient's own position during rollover.
+        previous = None
+        victim = None
+        debris = 0
+        while True:
             message = packet(packets8)
-            if message[0] == 3:
-                moved.append(message[1])
+            if message[0] == 9:
+                expect(previous == (3, 0), "v8 planets must follow its own position")
+                expect(message != planets, "round layout was not regenerated")
+                break
+            expect(packet(packets9) == message, "broadcast differs between bots")
+            if message[0] == 5:
+                if victim is None:
+                    victim = message[1]
+                expect(message[1] == victim and message[2][1] == 3, "invalid debris")
+                debris += 1
+            elif victim is not None:
+                expect(debris == 10 and message[:2] == (3, victim), "invalid respawn")
+                victim = None
+                debris = 0
+            elif message[0] == 6:
+                expect(message[2][1] == 3, "unexpected non-debris trace")
             else:
-                moved.clear()
-        expect(
-            moved == [0, 1],
-            "the round rollover must move both active players in slot order",
-        )
-        for player in moved:
-            expect(
-                packet(packets9)[:2] == (3, player), "v9 received a different rollover"
-            )
+                expect(message[0] == 3, "expected position broadcast")
+            previous = message[:2]
+        second = packet(packets8)
+        expect(second[:2] == (3, 1), "second slot must follow v8 planets")
+        expect(packet(packets9) == second, "v9 rollover position differs")
+        expect(packet(packets9) == message, "v9 rollover planets differ")
         v8.sendall(b"q\n")
         expect(
             packet(packets9) == (2, 0, ()), "remaining bot did not receive player leave"
         )
-        v9.sendall(b"v 0\n0\n")
+        # A second aim beyond the 128-byte read boundary belongs to the next tick.
+        v9.sendall(b"v 0\n0\n".ljust(128, b"\n") + b"90\n")
         expect(packet(packets9) == (5, 1, (0.0, 0.0)), "v9 should launch from rest")
+        expect(packet(packets9) == (5, 1, (90.0, 0.0)), "second aim should launch next tick")
         return {
             "checks": [
-                "v8 and v9 handshake and roster",
+                "v8 and v9 handshake, planets and roster",
                 "energy before launch",
                 "shot control and cost",
                 "same finished trace for both clients",
                 "round rollover",
                 "player leave",
-                "zero-speed launch",
+                "zero-speed launches across the 128-byte read boundary",
             ],
             "observations": {
                 "angle": angle,

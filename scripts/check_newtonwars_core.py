@@ -50,6 +50,8 @@ with ExitStack() as stack:
     c8.sendall(b"b 8\n")
     assert packet(r8) == (7, 0, (3,))
     assert packet(r8) == (1, 0, ())
+    planets = packet(r8)
+    assert planets[:2] == (9, 24)
     spawn = packet(r8)
 
     c9 = stack.enter_context(socket.create_connection(("127.0.0.1", bots), timeout=12))
@@ -57,6 +59,7 @@ with ExitStack() as stack:
     prompt(r9)
     c9.sendall(b"b 9\n")
     assert packet(r9) == (1, 1, ())
+    assert packet(r9) == planets
     assert packet(r9) == spawn
     assert packet(r9) == packet(r8)
     print("C bot listener passed v8/v9 handshakes and the legacy color command", flush=True)

@@ -1,18 +1,16 @@
-use std::{
-    collections::{BTreeMap, VecDeque},
-    num::NonZeroU16,
-};
+use std::{collections::BTreeMap, num::NonZeroU16};
 
 use serde::Serialize;
 
 use crate::{
+    layout::{self, Layout, distance},
     round_clock::{Phase, RoundClock, TICKS_PER_SECOND},
     trajectory::{Motion, SUBSTEPS_PER_TICK},
 };
 
 pub use crate::trajectory::Well;
 
-pub const SIZE: [f32; 2] = [1885.6, 1060.7];
+pub const SIZE: [f32; 2] = [layout::SIZE[0] as f32, layout::SIZE[1] as f32];
 pub const CAPACITY: u32 = 12;
 const DEFAULT_LAUNCH_SPEED: f64 = 10.0;
 const START_ENERGY: f64 = 20.0;
@@ -20,26 +18,24 @@ const ENERGY_REFILL_PER_TICK: f64 = 2.0 / TICKS_PER_SECOND as f64;
 const ENERGY_CAP: f64 = 200.01;
 const SHOT_SLOTS: usize = 16;
 const MAX_PATH: usize = 2_000;
-const FLIGHT_MARGIN: f32 = 500.0;
-const MAX_VISIBLE_TRACES: usize = 36;
-const WELL_RADIUS: f32 = 28.0;
-const PROBE_RADIUS: f32 = 4.0;
+const FLIGHT_MARGIN: f64 = 500.0;
+const PROBE_RADIUS: f64 = 4.0;
 const LAUNCH_CLEARANCE: f64 = 5.0;
-const INNER_BERTH: f32 = 0.30;
-const OUTER_BERTH: f32 = 0.40;
 
 #[derive(Clone, Serialize)]
 pub struct Player {
     pub id: u32,
     pub name: String,
-    pub position: [f32; 2],
+    pub position: [f64; 2],
+    pub deaths: u32,
+    pub bonus: bool,
     pub score: u32,
     pub energy: f64,
     pub speed: f64,
     #[serde(skip)]
     pending_aim: Option<f64>,
     #[serde(skip)]
-    next_shot_slot: usize,
+    current_slot: usize,
 }
 
 #[derive(Clone, Serialize)]
@@ -50,11 +46,27 @@ pub struct Trace {
     pub points: Vec<[f32; 2]>,
 }
 
+#[derive(Default)]
+struct Slot {
+    active: Option<Shot>,
+    completed: Option<Trace>,
+    acceleration: [f64; 2],
+}
+
 struct Shot {
     trace: Trace,
     motion: Motion,
-    slot: usize,
     cleared_launcher: bool,
+    deaths_at_launch: u32,
+}
+
+impl Slot {
+    fn finish(&mut self, shot: Shot, deaths: u32, updates: &mut Vec<Update>) {
+        if shot.deaths_at_launch == deaths {
+            self.completed = Some(shot.trace.clone());
+        }
+        updates.push(Update::Finished(shot.trace));
+    }
 }
 
 pub enum Update {
@@ -67,10 +79,9 @@ pub enum Update {
 pub struct Arena {
     pub clock: RoundClock,
     pub tick: u64,
-    wells: [Well; 2],
+    layout: Layout,
     players: BTreeMap<u32, Player>,
-    shots: Vec<Shot>,
-    traces: VecDeque<Trace>,
+    slots: Vec<[Slot; SHOT_SLOTS]>,
 }
 
 impl Arena {
@@ -78,10 +89,11 @@ impl Arena {
         Self {
             clock: RoundClock::new(play_seconds, end_card_seconds),
             tick: 0,
-            wells: generate_wells(),
+            layout: Layout::new(),
             players: BTreeMap::new(),
-            shots: Vec::new(),
-            traces: VecDeque::new(),
+            slots: (0..CAPACITY)
+                .map(|_| std::array::from_fn(|_| Slot::default()))
+                .collect(),
         }
     }
 
@@ -94,82 +106,108 @@ impl Arena {
     }
 
     pub fn add_player(&mut self, id: u32) {
+        let position = spawn(&self.layout, &self.players, id);
         self.players.insert(
             id,
             Player {
                 id,
-                name: format!("Probe {id}"),
-                position: berth(id, self.clock.round(), OUTER_BERTH),
+                name: "Anonymous".into(),
+                position,
+                deaths: 0,
+                bonus: false,
                 score: 0,
                 energy: START_ENERGY,
                 speed: DEFAULT_LAUNCH_SPEED,
                 pending_aim: None,
-                next_shot_slot: 0,
+                current_slot: 0,
             },
         );
     }
 
     pub fn remove_player(&mut self, id: u32) {
         self.players.remove(&id);
-        self.clear_traces(id);
-        self.shots.retain(|shot| shot.trace.owner != id);
+        for slot in &mut self.slots[id as usize] {
+            slot.active = None;
+            slot.completed = None;
+        }
     }
 
     pub fn clear_traces(&mut self, id: u32) {
-        self.traces.retain(|trace| trace.owner != id);
+        for slot in &mut self.slots[id as usize] {
+            slot.completed = None;
+        }
     }
 
     pub fn traces(&self) -> impl Iterator<Item = &Trace> {
-        self.traces.iter()
+        self.slots
+            .iter()
+            .flatten()
+            .filter_map(|s| s.completed.as_ref())
     }
 
     pub fn in_flight(&self) -> impl Iterator<Item = &Trace> {
-        self.shots.iter().map(|shot| &shot.trace)
+        self.slots
+            .iter()
+            .flatten()
+            .filter_map(|s| s.active.as_ref().map(|shot| &shot.trace))
     }
 
-    pub fn wells(&self) -> [Well; 2] {
-        self.wells
+    pub fn wells(&self) -> &[Well] {
+        &self.layout.wells
     }
 
-    /// Hold the last requested aim until a playing tick can launch it.
+    /// Keep the last aim until the player has enough energy to launch.
     pub fn queue_aim(&mut self, id: u32, angle: f64) {
-        if angle.is_finite()
-            && let Some(player) = self.players.get_mut(&id)
-        {
-            player.pending_aim = Some(angle);
+        if let Some(player) = self.players.get_mut(&id) {
+            player.pending_aim = Some(if angle.abs() < 720.0 { angle } else { 0.0 });
         }
     }
 
-    fn fire(&mut self, id: u32, angle: f64) -> Option<f64> {
-        let player = self.players.get_mut(&id)?;
-        let speed = player.speed;
-        if !(0.0..=50.0).contains(&speed) || player.energy < speed {
-            return None;
+    fn launch(
+        &mut self,
+        id: u32,
+        angle: f64,
+        debris_origin: Option<[f64; 2]>,
+        updates: &mut Vec<Update>,
+    ) {
+        let player = self.players.get_mut(&id).unwrap();
+        let (origin, speed) = if let Some(origin) = debris_origin {
+            (origin, 3.0)
+        } else {
+            if !(0.0..=50.0).contains(&player.speed) || player.energy < player.speed {
+                return;
+            }
+            player.energy -= player.speed;
+            player.pending_aim = None;
+            (player.position, player.speed)
+        };
+        player.current_slot = (player.current_slot + 1) % SHOT_SLOTS;
+        let slot = &mut self.slots[id as usize][player.current_slot];
+        let heading = angle / 180.0 * std::f64::consts::PI;
+        let velocity = [heading.cos() * speed, -heading.sin() * speed];
+        let mut motion = Motion::new(origin, velocity, &self.layout.wells);
+        if debris_origin.is_some() {
+            // Debris reuses the slot's last acceleration. New slots start at zero.
+            motion.acceleration = slot.acceleration;
         }
-        let slot = player.next_shot_slot;
-        player.next_shot_slot = (slot + 1) % SHOT_SLOTS;
-        // A launch replaces the previous occupant without reporting a finished trace.
-        self.shots
-            .retain(|shot| shot.trace.owner != id || shot.slot != slot);
-        let heading = angle.to_radians();
-        player.energy -= speed;
-        player.pending_aim = None;
-        self.shots.push(Shot {
-            slot,
-            cleared_launcher: false,
+        slot.acceleration = motion.acceleration;
+        slot.completed = None;
+        slot.active = Some(Shot {
             trace: Trace {
                 owner: id,
                 angle,
                 speed,
-                points: vec![player.position],
+                points: vec![origin.map(|x| x as f32)],
             },
-            motion: Motion::new(
-                player.position,
-                [heading.cos() * speed, -heading.sin() * speed],
-                &self.wells,
-            ),
+            motion,
+            cleared_launcher: false,
+            deaths_at_launch: player.deaths,
         });
-        Some(speed)
+        updates.push(Update::Launched {
+            player: id,
+            angle,
+            speed,
+        });
     }
 
     pub fn step(&mut self) -> Vec<Update> {
@@ -184,13 +222,7 @@ impl Arena {
             .filter_map(|player| player.pending_aim.map(|angle| (player.id, angle)))
             .collect();
         for (player, angle) in pending {
-            if let Some(speed) = self.fire(player, angle) {
-                updates.push(Update::Launched {
-                    player,
-                    angle,
-                    speed,
-                });
-            }
+            self.launch(player, angle, None, &mut updates);
         }
 
         // Launches spend the previous balance. Refilling happens before any hit resets.
@@ -199,89 +231,19 @@ impl Arena {
         }
 
         if self.clock.phase() == Phase::Playing {
-            let wells = self.wells();
-            let round = self.clock.round();
-            self.shots.retain_mut(|shot| {
-                let owner = shot.trace.owner;
-                let mut hit_player = None;
-                let mut terminal_point = None;
-                for _ in 0..SUBSTEPS_PER_TICK {
-                    let start = shot.motion.position();
-                    let next = shot.motion.advance(&wells);
-                    let contacts = wells
-                        .iter()
-                        .map(|well| (well.position, well.radius, None))
-                        .chain(
-                            self.players
-                                .values()
-                                .filter(|target| target.id != owner || shot.cleared_launcher)
-                                .map(|target| (target.position, PROBE_RADIUS, Some(target.id))),
-                        );
-                    let contact = contacts
-                        .filter_map(|(center, radius, target)| {
-                            contact_time(start, next, center, radius)
-                                .map(|t| (t, center, radius, target))
-                        })
-                        .min_by(|a, b| a.0.total_cmp(&b.0));
-                    if let Some((t, center, radius, target)) = contact {
-                        hit_player = target;
-                        terminal_point = Some(contact_point(start, next, center, radius, t));
-                        break;
-                    }
-                    if next.iter().zip(SIZE).any(|(&coordinate, side)| {
-                        !(-f64::from(FLIGHT_MARGIN)..=f64::from(side) + f64::from(FLIGHT_MARGIN))
-                            .contains(&coordinate)
-                    }) {
-                        terminal_point = Some(next.map(|coordinate| coordinate as f32));
-                        break;
-                    }
-                    if !shot.cleared_launcher {
-                        let [x, y] = shot.trace.points[0].map(f64::from);
-                        let distance_squared = (next[0] - x).powi(2) + (next[1] - y).powi(2);
-                        shot.cleared_launcher = distance_squared > LAUNCH_CLEARANCE.powi(2);
-                    }
-                }
-                shot.trace.points.push(
-                    terminal_point.unwrap_or_else(|| {
-                        shot.motion.position().map(|coordinate| coordinate as f32)
-                    }),
-                );
-                if terminal_point.is_none() && shot.trace.points.len() < MAX_PATH {
-                    return true;
-                }
+            self.simulate(&mut updates);
+        }
 
-                let trace = Trace {
-                    points: std::mem::take(&mut shot.trace.points),
-                    ..shot.trace
-                };
-                if self.traces.len() == MAX_VISIBLE_TRACES {
-                    self.traces.pop_front();
-                }
-                self.traces.push_back(trace.clone());
-                updates.push(Update::Finished(trace));
-                if let Some(id) = hit_player {
-                    if owner != id {
-                        let reward = self.players[&id].energy / 2.0;
-                        let shooter = self.players.get_mut(&owner).unwrap();
-                        shooter.score += 1;
-                        shooter.energy += reward;
-                    }
-                    let target = self.players.get_mut(&id).unwrap();
-                    let outer = berth(id, round, OUTER_BERTH);
-                    target.position = if target.position == outer {
-                        berth(id, round, INNER_BERTH)
-                    } else {
-                        outer
-                    };
-                    target.energy = START_ENERGY;
-                    target.pending_aim = None;
-                    updates.push(Update::Repositioned {
-                        player: id,
-                        position: target.position,
-                    });
-                }
-                false
-            });
+        if (self.clock.ticks_remaining() - 1).is_multiple_of(64) {
+            let best = self
+                .players
+                .values()
+                .map(|p| (p.score, std::cmp::Reverse(p.deaths)))
+                .max();
+            for p in self.players.values_mut() {
+                p.bonus = (p.score != 0 || p.deaths != 0)
+                    && Some((p.score, std::cmp::Reverse(p.deaths))) == best;
+            }
         }
 
         self.tick += 1;
@@ -292,89 +254,115 @@ impl Arena {
         self.clock.step();
         if self.clock.round() != round {
             self.tick = 0;
-            self.wells = generate_wells();
-            self.shots.clear();
-            self.traces.clear();
-            for player in self.players.values_mut() {
-                player.position = berth(player.id, self.clock.round(), OUTER_BERTH);
-                player.score = 0;
-                player.energy = START_ENERGY;
-                player.speed = DEFAULT_LAUNCH_SPEED;
-                player.pending_aim = None;
-                player.next_shot_slot = 0;
+            self.layout = Layout::new();
+            for id in self.players.keys().copied().collect::<Vec<_>>() {
+                let name = std::mem::take(&mut self.players.get_mut(&id).unwrap().name);
+                self.remove_player(id);
+                self.add_player(id);
+                self.players.get_mut(&id).unwrap().name = name;
             }
             updates.push(Update::NewRound);
         }
         updates
     }
-}
 
-fn generate_wells() -> [Well; 2] {
-    let phase = rand::random_range(0.0..std::f32::consts::TAU);
-    [phase, phase + std::f32::consts::PI].map(|phase| Well {
-        position: [
-            SIZE[0] * 0.5 + phase.cos() * 360.0,
-            SIZE[1] * 0.5 + phase.sin() * 210.0,
-        ],
-        radius: WELL_RADIUS,
-    })
-}
-
-/// Earliest intersection of a traveled segment with a circular target.
-fn contact_time(start: [f64; 2], end: [f64; 2], center: [f32; 2], radius: f32) -> Option<f64> {
-    let [sx, sy] = start;
-    let [ex, ey] = end;
-    let [cx, cy] = center.map(f64::from);
-    let radius = f64::from(radius);
-    let [dx, dy] = [ex - sx, ey - sy];
-    let [x, y] = [sx - cx, sy - cy];
-    let c = x * x + y * y - radius * radius;
-    if c <= 0.0 {
-        return Some(0.0);
-    }
-    let a = dx * dx + dy * dy;
-    let b = x * dx + y * dy;
-    let discriminant = b * b - a * c;
-    if a == 0.0 || discriminant < 0.0 {
-        return None;
-    }
-    let entry = (-b - discriminant.sqrt()) / a;
-    (0.0..=1.0).contains(&entry).then_some(entry)
-}
-
-fn contact_point(
-    start: [f64; 2],
-    end: [f64; 2],
-    center: [f32; 2],
-    radius: f32,
-    t: f64,
-) -> [f32; 2] {
-    let point = std::array::from_fn(|axis| (start[axis] + (end[axis] - start[axis]) * t) as f32);
-    let dx = f64::from(point[0]) - f64::from(center[0]);
-    let dy = f64::from(point[1]) - f64::from(center[1]);
-    if dx.hypot(dy) <= f64::from(radius) {
-        return point;
-    }
-
-    // The binary protocol rounds coordinates to f32. When rounding puts the
-    // contact outside the circle, use the adjacent representable position inward.
-    std::array::from_fn(|axis| {
-        if point[axis] < center[axis] {
-            point[axis].next_up()
-        } else if point[axis] > center[axis] {
-            point[axis].next_down()
-        } else {
-            point[axis]
+    fn simulate(&mut self, updates: &mut Vec<Update>) {
+        // A hit can populate later slots that still get their turn this tick.
+        for owner in 0..self.slots.len() {
+            for index in 0..SHOT_SLOTS {
+                // A self-hit can replace even this slot. Its debris gets the
+                // remaining substeps, while a dead slot stops immediately.
+                for _ in 0..SUBSTEPS_PER_TICK {
+                    let slot = &mut self.slots[owner][index];
+                    let Some(shot) = slot.active.as_mut() else {
+                        break;
+                    };
+                    let point = shot.motion.advance(&self.layout.wells);
+                    slot.acceleration = shot.motion.acceleration;
+                    let victim = self
+                        .players
+                        .values()
+                        .find(|player| {
+                            let d = distance(point, player.position);
+                            if player.id == shot.trace.owner && d > LAUNCH_CLEARANCE {
+                                shot.cleared_launcher = true;
+                            }
+                            shot.cleared_launcher && d <= PROBE_RADIUS
+                        })
+                        .map(|p| p.id);
+                    if victim.is_none()
+                        && point
+                            .iter()
+                            .zip(layout::SIZE)
+                            .all(|(&x, side)| (-FLIGHT_MARGIN..=side + FLIGHT_MARGIN).contains(&x))
+                        && self
+                            .layout
+                            .wells
+                            .iter()
+                            .all(|w| distance(point, w.position) > w.radius)
+                    {
+                        continue;
+                    }
+                    let mut shot = slot.active.take().unwrap();
+                    let id = shot.trace.owner;
+                    shot.trace.points.push(point.map(|x| x as f32));
+                    slot.finish(shot, self.players[&id].deaths, updates);
+                    if let Some(target) = victim {
+                        self.hit(id, target, updates);
+                    }
+                }
+            }
         }
-    })
+        // Even flights created in slots already visited get a sample this tick.
+        for slot in self.slots.iter_mut().flatten() {
+            let Some(shot) = slot.active.as_mut() else {
+                continue;
+            };
+            let point = shot.motion.position().map(|x| x as f32);
+            shot.trace.points.push(point);
+            if shot.trace.points.len() == MAX_PATH - 1 {
+                shot.trace.points.push(point);
+                let shot = slot.active.take().unwrap();
+                let deaths = self.players[&shot.trace.owner].deaths;
+                slot.finish(shot, deaths, updates);
+            }
+        }
+    }
+
+    fn hit(&mut self, owner: u32, id: u32, updates: &mut Vec<Update>) {
+        if owner != id {
+            let reward = self.players[&id].energy / 2.0;
+            let points = 1 + u32::from(self.players[&id].bonus);
+            let shooter = self.players.get_mut(&owner).unwrap();
+            shooter.score += points;
+            shooter.energy += reward;
+        }
+        self.clear_traces(id);
+        let position = spawn(&self.layout, &self.players, id);
+        let target = self.players.get_mut(&id).unwrap();
+        let origin = target.position;
+        target.deaths += 1;
+        target.bonus = false;
+        target.position = position;
+        target.energy = START_ENERGY;
+        target.pending_aim = None;
+        for _ in 0..10 {
+            self.launch(id, rand::random_range(0.0..=360.0), Some(origin), updates);
+        }
+        updates.push(Update::Repositioned {
+            player: id,
+            position: position.map(|x| x as f32),
+        });
+    }
 }
 
-fn berth(id: u32, round: u64, radius: f32) -> [f32; 2] {
-    let bearing = id as f32 / CAPACITY as f32 * std::f32::consts::TAU + round as f32 * 0.415;
-    [
-        SIZE[0] * (0.5 + radius * bearing.cos()),
-        SIZE[1] * (0.5 + radius * bearing.sin()),
-    ]
+fn spawn(layout: &Layout, players: &BTreeMap<u32, Player>, id: u32) -> [f64; 2] {
+    let others: Vec<_> = players
+        .values()
+        .filter(|p| p.id != id)
+        .map(|p| p.position)
+        .collect();
+    layout.spawn(&others)
 }
 
 #[cfg(test)]
@@ -385,24 +373,13 @@ mod tests {
     fn a_long_flight_records_the_full_legacy_trace_budget() {
         let mut arena = Arena::new(NonZeroU16::new(60).unwrap(), 7);
         arena.add_player(0);
-        // Keep a shot in equilibrium between equal wells to exercise the trace limit.
-        arena.wells = [800.0, 1000.0].map(|x| Well {
-            position: [x, 500.0],
-            radius: WELL_RADIUS,
-        });
-        arena.shots.push(Shot {
-            slot: 0,
-            cleared_launcher: false,
-            trace: Trace {
-                owner: 0,
-                angle: 0.0,
-                speed: 0.0,
-                points: vec![[900.0, 500.0]],
-            },
-            motion: Motion::new([900.0, 500.0], [0.0, 0.0], &arena.wells),
-        });
-
-        for tick in 1..1999 {
+        arena.layout.wells.clear();
+        let shooter = arena.player(0).unwrap();
+        shooter.position = [900., 500.];
+        shooter.speed = 0.1;
+        arena.queue_aim(0, 0.);
+        assert!(matches!(arena.step().as_slice(), [Update::Launched { .. }]));
+        for tick in 2..1998 {
             assert!(arena.step().is_empty(), "flight ended early on tick {tick}");
         }
         let updates = arena.step();
@@ -410,13 +387,15 @@ mod tests {
             panic!("shot should finish on the 2,000th trace point");
         };
         assert_eq!(trace.points.len(), 2000);
+        assert_eq!(trace.points[1998..], [[1099.8, 500.0]; 2]);
         assert!(arena.in_flight().next().is_none());
     }
 
     #[test]
     fn published_flight_matches_newtonwars_motion_at_wire_precision() {
         let mut arena = Arena::new(NonZeroU16::MIN, 7);
-        arena.wells = [
+        arena.layout.min_potential = 0.0;
+        arena.layout.wells = [
             Well {
                 position: [950.0, 565.0],
                 radius: 28.0,
@@ -425,7 +404,8 @@ mod tests {
                 position: [1100.0, 300.0],
                 radius: 32.0,
             },
-        ];
+        ]
+        .to_vec();
         arena.add_player(0);
         let shooter = arena.player(0).unwrap();
         shooter.position = [850.0, 500.0];
@@ -454,28 +434,30 @@ mod tests {
     #[test]
     fn curved_flight_hits_a_probe_that_the_tick_chord_would_miss() {
         let mut arena = Arena::new(NonZeroU16::MIN, 7);
-        arena.wells = [[950.0, 565.0], [1100.0, 300.0]].map(|position| Well {
-            position,
-            radius: WELL_RADIUS,
-        });
+        arena.layout.min_potential = 0.0;
+        arena.layout.wells = [[950.0, 565.0], [1100.0, 300.0]]
+            .map(|position| Well {
+                position,
+                radius: 28.0,
+            })
+            .to_vec();
         arena.add_player(0);
         arena.add_player(1);
         let shooter = arena.player(0).unwrap();
         shooter.position = [850.0, 500.0];
         shooter.energy = 60.0;
         shooter.speed = 22.0;
-        let target = [860.8, 496.014];
+        let target = [860.56, 496.014];
         arena.player(1).unwrap().position = target;
-        // The straight chord to the C reference endpoint misses the probe.
-        assert!(
-            contact_time([850.0, 500.0], [872.0788, 500.0425], target, PROBE_RADIUS,).is_none()
-        );
+        // The straight chord at x=860.56 is more than four units above the target.
+        assert!(500.0 + 10.56 * 0.0425 / 22.0788 - target[1] > 4.0);
 
         arena.queue_aim(0, 0.0);
         let updates = arena.step();
         let [
             Update::Launched { .. },
             Update::Finished(trace),
+            ..,
             Update::Repositioned { player: 1, .. },
         ] = updates.as_slice()
         else {
@@ -484,16 +466,19 @@ mod tests {
         assert_eq!(trace.points.len(), 2);
         let [x, y] = trace.points[1].map(f64::from);
         assert!(x < 872.0);
-        assert!((x - f64::from(target[0])).hypot(y - f64::from(target[1])) <= 4.0);
+        assert!((x - target[0]).hypot(y - target[1]) <= 4.0);
     }
 
     #[test]
     fn a_returning_shot_can_hit_its_owner_after_clearing_the_launcher() {
         let mut arena = Arena::new(NonZeroU16::MIN, 7);
-        arena.wells = [[960.0, 500.0], [1600.0, 1000.0]].map(|position| Well {
-            position,
-            radius: WELL_RADIUS,
-        });
+        arena.layout.min_potential = 0.0;
+        arena.layout.wells = [[960.0, 500.0], [1600.0, 1000.0]]
+            .map(|position| Well {
+                position,
+                radius: 28.0,
+            })
+            .to_vec();
         arena.add_player(0);
         let shooter = arena.player(0).unwrap();
         shooter.position = [910.0, 500.0];
@@ -510,6 +495,7 @@ mod tests {
             .expect("the shot should finish during play");
         let [
             Update::Finished(trace),
+            ..,
             Update::Repositioned {
                 player: 0,
                 position,
@@ -526,19 +512,96 @@ mod tests {
     }
 
     #[test]
-    fn rounded_wire_endpoint_stays_inside_the_hit_radius() {
-        let y = 1000.1_f32;
-        let start = [1180.0, f64::from(y)];
-        let end = [1220.0, f64::from(y)];
-        let center = [1200.0, 1000.0];
-        let time = contact_time(start, end, center, 4.0).unwrap();
-        let rounded = (1180.0 + 40.0 * time) as f32;
-        let dy = start[1] - 1000.0;
-        assert!((f64::from(rounded) - 1200.0).hypot(dy) > 4.0);
+    fn impact_reports_the_first_sample_inside_the_target() {
+        let mut arena = Arena::new(NonZeroU16::MIN, 0);
+        arena.add_player(0);
+        arena.add_player(1);
+        arena.layout.wells.clear();
+        arena.layout.min_potential = 0.0;
+        let shooter = arena.player(0).unwrap();
+        shooter.position = [100., 100.];
+        shooter.speed = 50.;
+        shooter.energy = 50.;
+        arena.player(1).unwrap().position = [121., 100.];
+        arena.queue_aim(0, 0.);
+        let events = arena.step();
+        let [
+            Update::Launched { player: 0, .. },
+            Update::Finished(_),
+            debris @ ..,
+            Update::Repositioned { player: 1, .. },
+        ] = events.as_slice()
+        else {
+            panic!("expected hit and respawn")
+        };
+        assert_eq!(debris.len(), 10);
+        assert!(debris.iter().all(|e|matches!(e,Update::Launched{player:1,speed:3.0,angle} if (0.0..=360.0).contains(angle))));
+        assert_eq!(arena.in_flight().count(), 10);
+        for shot in arena.in_flight() {
+            assert_eq!(shot.points[0], [121., 100.]);
+            assert_eq!(shot.points.len(), 2);
+        }
+        assert_eq!(arena.player(1).unwrap().deaths, 1);
+        assert!((arena.player(0).unwrap().energy - 10.05).abs() < 1e-10);
+        assert_eq!(
+            arena.traces().next().unwrap().points,
+            [[100., 100.], [118., 100.]]
+        );
+    }
 
-        let point = contact_point(start, end, center, 4.0, time);
-        assert_eq!(point, [rounded.next_up(), y.next_down()]);
-        assert!((f64::from(point[0]) - 1200.0).hypot(f64::from(point[1]) - 1000.0) <= 4.0);
+    #[test]
+    fn debris_in_an_earlier_slot_waits_and_a_surviving_old_shot_only_reports_its_finish() {
+        let mut arena = Arena::new(NonZeroU16::MIN, 0);
+        arena.layout.wells.clear();
+        arena.layout.min_potential = 0.;
+        arena.add_player(0);
+        arena.add_player(1);
+        let victim = arena.player(0).unwrap();
+        victim.position = [-470., 100.];
+        victim.speed = 20.;
+        let shooter = arena.player(1).unwrap();
+        shooter.position = [-450., 100.];
+        shooter.speed = 20.;
+        arena.queue_aim(0, 180.);
+        arena.queue_aim(1, 180.);
+        arena.step();
+        let debris: Vec<_> = arena.in_flight().filter(|t| t.speed == 3.).collect();
+        assert_eq!(debris.len(), 10);
+        assert!(debris.iter().all(|t| t.points == [[-470., 100.]; 2]));
+        assert!(
+            matches!(arena.step().as_slice(),[Update::Finished(t)] if t.owner==0 && t.speed==20.)
+        );
+        assert!(arena.traces().all(|t| t.owner != 0));
+    }
+
+    #[test]
+    fn debris_wraps_and_uses_the_previous_acceleration_in_a_replaced_slot() {
+        let mut arena = Arena::new(NonZeroU16::MIN, 0);
+        arena.add_player(0);
+        arena.player(0).unwrap().current_slot = 14;
+        arena.slots[0][0].acceleration = [12.5, -4.25];
+        let mut updates = Vec::new();
+        arena.hit(0, 0, &mut updates);
+        assert_eq!(arena.player(0).unwrap().current_slot, 8);
+        assert_eq!(
+            arena.slots[0][0]
+                .active
+                .as_ref()
+                .unwrap()
+                .motion
+                .acceleration,
+            [12.5, -4.25]
+        );
+        assert_eq!(
+            arena.slots[0][15]
+                .active
+                .as_ref()
+                .unwrap()
+                .motion
+                .acceleration,
+            [0., 0.]
+        );
+        assert!(arena.slots[0][9].active.is_none());
     }
 
     #[test]
@@ -551,6 +614,8 @@ mod tests {
         shooter.energy = 60.0;
         shooter.speed = 50.0;
         arena.player(1).unwrap().position = [120.0, 100.0];
+        arena.layout.wells.clear();
+        arena.layout.min_potential = 0.0;
         for _ in 0..59 {
             arena.step_with_round_end(|_| panic!("early final frame"));
         }

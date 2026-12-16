@@ -8,7 +8,7 @@ const HELP: &str = "NeumannWars
   --bots ADDRESS          Bot TCP listener (default 127.0.0.1:3490)
   --web ADDRESS           Browser HTTP listener (default 127.0.0.1:8080)
   --round-seconds NUMBER  Playing time per round (default 300)
-  --end-card-seconds N    Results screen duration (default 7, 0 to skip)
+  --end-card-seconds N    Results screen duration (default 10, 0 to skip)
   --bot-view-only        Disable full live viewing
   --newtonwars-core PATH Run the original headless NewtonWars executable";
 

@@ -19,6 +19,24 @@ async fn prompt(socket: &mut TcpStream) -> io::Result<()> {
     Err(io::Error::other("missing prompt"))
 }
 
+// A missing planet frame made clients interpret the roster as the gravity field.
+async fn planets(socket: &mut TcpStream) -> io::Result<Vec<[f64; 4]>> {
+    assert_eq!(socket.read_u32_le().await?, 9);
+    assert_eq!(socket.read_u32_le().await?, 24);
+    assert_eq!(socket.read_u32_le().await?, 32);
+    let mut result = Vec::new();
+    for _ in 0..24 {
+        let x = socket.read_f64_le().await?;
+        let y = socket.read_f64_le().await?;
+        let radius = socket.read_f64_le().await?;
+        let mass = socket.read_f64_le().await?;
+        assert!((20.0..=40.0).contains(&radius));
+        assert_eq!(mass, radius * radius * radius / 10.0);
+        result.push([x, y, radius, mass]);
+    }
+    Ok(result)
+}
+
 async fn positions(socket: &mut TcpStream, count: usize) -> io::Result<Vec<[f32; 2]>> {
     let mut positions = Vec::new();
     for player in 0..count {
@@ -50,6 +68,7 @@ async fn v8_and_v9_clients_receive_shots_and_a_new_round_over_tcp() {
         assert_eq!(v8.read_u32_le().await?, 3);
         assert_eq!(v8.read_u32_le().await?, 1);
         assert_eq!(v8.read_u32_le().await?, 0);
+        let layout = planets(&mut v8).await?;
         let before = positions(&mut v8, 1).await?;
 
         let mut v9 = TcpStream::connect(address).await?;
@@ -57,6 +76,7 @@ async fn v8_and_v9_clients_receive_shots_and_a_new_round_over_tcp() {
         v9.write_all(b"b 9\nn Savo\nu\n").await?;
         assert_eq!(v9.read_u32_le().await?, 1);
         assert_eq!(v9.read_u32_le().await?, 1);
+        assert_eq!(planets(&mut v9).await?, layout);
         let both = positions(&mut v9, 2).await?;
         assert_eq!(both[0], before[0]);
         assert_eq!(v9.read_u32_le().await?, 8);
@@ -82,7 +102,42 @@ async fn v8_and_v9_clients_receive_shots_and_a_new_round_over_tcp() {
         assert!(next[1] < before[0][1]);
         let mut rest = vec![0; (points as usize - 2) * 8];
         v9.read_exact(&mut rest).await?;
-        let after = positions(&mut v9, 2).await?;
+        // Random maps may cause a hit before rollover. Each hit produces
+        // ten debris launches and a respawn, with later traces for debris.
+        loop {
+            match v9.read_u32_le().await? {
+                5 => {
+                    let victim = v9.read_u32_le().await?;
+                    for i in 0..10 {
+                        if i > 0 {
+                            assert_eq!(v9.read_u32_le().await?, 5);
+                            assert_eq!(v9.read_u32_le().await?, victim);
+                        }
+                        assert!((0.0..=360.0).contains(&v9.read_f64_le().await?));
+                        assert_eq!(v9.read_f64_le().await?, 3.0);
+                    }
+                    assert_eq!(v9.read_u32_le().await?, 3);
+                    assert_eq!(v9.read_u32_le().await?, victim);
+                    v9.read_exact(&mut [0; 8]).await?;
+                }
+                6 => {
+                    assert!(v9.read_u32_le().await? < 2);
+                    assert!((0.0..=360.0).contains(&v9.read_f64_le().await?));
+                    assert_eq!(v9.read_f64_le().await?, 3.0);
+                    let count = v9.read_u32_le().await? as usize;
+                    assert!((2..=2_000).contains(&count));
+                    v9.read_exact(&mut vec![0; 8 * count]).await?;
+                }
+                3 => break,
+                kind => panic!("unexpected packet {kind} before rollover"),
+            }
+        }
+        assert_eq!(v9.read_u32_le().await?, 0);
+        let first = [v9.read_f32_le().await?, v9.read_f32_le().await?];
+        assert_eq!(v9.read_u32_le().await?, 3);
+        assert_eq!(v9.read_u32_le().await?, 1);
+        let after = [first, [v9.read_f32_le().await?, v9.read_f32_le().await?]];
+        assert_ne!(planets(&mut v9).await?, layout);
         assert_ne!(after[0], both[0]);
         assert_ne!(after[1], both[1]);
 
@@ -101,7 +156,7 @@ async fn v8_and_v9_clients_receive_shots_and_a_new_round_over_tcp() {
 }
 
 #[tokio::test]
-async fn a_legacy_name_line_keeps_the_session_open() {
+async fn legacy_text_commands_and_a_long_name_keep_the_session_open() {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
     let task = tokio::spawn(server::run(
@@ -113,6 +168,14 @@ async fn a_legacy_name_line_keeps_the_session_open() {
     timeout(Duration::from_secs(3), async {
         let mut socket = TcpStream::connect(address).await?;
         prompt(&mut socket).await?;
+        socket.write_all(b"g\nu\ne\n").await?;
+        let mut response = [0; 23];
+        socket.read_exact(&mut response).await?;
+        assert_eq!(&response, b"255  51  51\n>   20\n> > ");
+        socket.write_all(b"e\n").await?;
+        let mut echoed = [0; 5];
+        socket.read_exact(&mut echoed).await?;
+        assert_eq!(&echoed, b"e\r\n> ");
         let mut command = b"n Grace\x07 Hopper ".to_vec();
         command.extend([b'X'; 200]);
         command.push(b'\n');
@@ -146,6 +209,7 @@ async fn version_zero_enters_legacy_bot_mode_and_can_toggle_back() {
         socket.write_all(b"b 0\n").await?;
         assert_eq!(socket.read_u32_le().await?, 1);
         assert_eq!(socket.read_u32_le().await?, 0);
+        planets(&mut socket).await?;
         let x = positions(&mut socket, 1).await?[0][0];
 
         let angle = if x < SIZE[0] / 2.0 { 180 } else { 0 };
@@ -185,9 +249,15 @@ async fn a_command_batch_reports_energy_before_launching_its_last_aim() {
         socket.write_all(b"b 9\n").await?;
         assert_eq!(socket.read_u32_le().await?, 1);
         assert_eq!(socket.read_u32_le().await?, 0);
+        planets(&mut socket).await?;
         positions(&mut socket, 1).await?;
 
-        socket.write_all(b"v 2\n45\n135\nu\n").await?;
+        // A second read used to overwrite the first aim before either
+        // launched. Only the first 128 bytes may run in the current tick.
+        let mut batch = b"v 2\n45\n135\nu\n".to_vec();
+        batch.resize(128, b'\n');
+        batch.extend(b"v 50\n90\nu\n");
+        socket.write_all(&batch).await?;
         assert_eq!(socket.read_u32_le().await?, 8);
         assert_eq!(socket.read_u32_le().await?, 0);
         let before = socket.read_f64_le().await?;
@@ -197,7 +267,6 @@ async fn a_command_batch_reports_energy_before_launching_its_last_aim() {
         assert_eq!(socket.read_f64_le().await?, 135.0);
         assert_eq!(socket.read_f64_le().await?, 2.0);
 
-        socket.write_all(b"v 50\n90\nu\n").await?;
         assert_eq!(socket.read_u32_le().await?, 8);
         assert_eq!(socket.read_u32_le().await?, 0);
         let after = socket.read_f64_le().await?;
@@ -234,6 +303,7 @@ async fn v9_can_launch_a_probe_from_rest_without_spending_energy() {
         socket.write_all(b"b 9\n").await?;
         assert_eq!(socket.read_u32_le().await?, 1);
         assert_eq!(socket.read_u32_le().await?, 0);
+        planets(&mut socket).await?;
         positions(&mut socket, 1).await?;
 
         socket.write_all(b"v 0\n0\nu\n").await?;
@@ -304,4 +374,43 @@ async fn a_round_without_an_end_card_replays_its_last_playing_tick() {
     assert_eq!(frame["tick"], 60);
     assert_eq!(frame["scene"]["full"]["end_card"], true);
     assert_eq!(frame["scene"]["full"]["ticks_remaining"], 0);
+}
+
+#[tokio::test]
+async fn each_bot_on_the_same_ip_has_its_own_input_budget() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let task = tokio::spawn(server::run(
+        listener,
+        Spectators::new(false),
+        NonZeroU16::new(30).unwrap(),
+        0,
+    ));
+    timeout(Duration::from_secs(3), async {
+        let mut first = TcpStream::connect(address).await?;
+        prompt(&mut first).await?;
+        let mut second = TcpStream::connect(address).await?;
+        prompt(&mut second).await?;
+        let mut burst = vec![b'\n'; 598];
+        burst.extend(b"g\n");
+        first.write_all(&burst).await?;
+        assert_eq!(
+            first.read(&mut [0; 1]).await?,
+            0,
+            "over-budget bot stayed connected"
+        );
+        let mut batch = vec![b'\n'; 508];
+        batch.extend(b"b 9\n");
+        second.write_all(&batch).await?;
+        assert_eq!(second.read_u32_le().await?, 1);
+        assert_eq!(second.read_u32_le().await?, 1);
+        planets(&mut second).await?;
+        assert_eq!(second.read_u32_le().await?, 3);
+        assert_eq!(second.read_u32_le().await?, 1);
+        Ok::<(), io::Error>(())
+    })
+    .await
+    .unwrap()
+    .unwrap();
+    task.abort();
 }
