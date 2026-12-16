@@ -1,4 +1,4 @@
-# NeumannWars
+# VonNeumannWars
 
 A headless Rust arena for NewtonWars bots, with a separate read-only browser viewer. Each round generates 24 planets. Players spawn in a common gravitational potential range, at least 208 units apart. The server sends bots the planet layout on connection and at round changes.
 
@@ -69,7 +69,7 @@ bots behind one IP and omits local C administration commands.
 
 ## Compare the legacy bot protocol
 
-Start an empty NewtonWars instance on localhost port 3490. Use `-roundtime 4 -sendplanets 1` for a short reference round with planet broadcasts. Start NeumannWars on a different port, then run the probe from another terminal.
+Start an empty NewtonWars instance on localhost port 3490. Use `-roundtime 4 -sendplanets 1` for a short reference round with planet broadcasts. Start VonNeumannWars on a different port, then run the probe from another terminal.
 
 ```sh
 cargo run --release --locked -- --bots 127.0.0.1:3491 --round-seconds 4

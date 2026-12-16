@@ -24,7 +24,7 @@ const WRITE_TIMEOUT: Duration = Duration::from_secs(2);
 const IDLE_TICKS: u32 = 300 * TICKS_PER_SECOND;
 const INPUT_BURST: usize = 512;
 const TICKS_PER_BYTE: u64 = 3;
-const WELCOME: &[u8] = b"\r\nNeumannWars. Use b 8 or b 9 for bot mode.\r\n> ";
+const WELCOME: &[u8] = b"\r\nVonNeumannWars. Use b 8 or b 9 for bot mode.\r\n> ";
 
 struct TickSchedule {
     next: Instant,

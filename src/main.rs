@@ -4,7 +4,7 @@ use axum::{Json, Router, response::Html, routing::get};
 use neumannwars::{round_clock::DEFAULT_END_CARD_SECONDS, server, spectator::Spectators};
 use serde::Serialize;
 
-const HELP: &str = "NeumannWars
+const HELP: &str = "VonNeumannWars
   --bots ADDRESS          Bot TCP listener (default 127.0.0.1:3490)
   --web ADDRESS           Browser HTTP listener (default 127.0.0.1:8080)
   --round-seconds NUMBER  Playing time per round (default 300)

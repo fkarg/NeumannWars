@@ -205,7 +205,7 @@ def main():
         "--reference", type=int, required=True, help="TCP port of the NewtonWars arena"
     )
     parser.add_argument(
-        "--candidate", type=int, required=True, help="TCP port of the NeumannWars arena"
+        "--candidate", type=int, required=True, help="TCP port of the VonNeumannWars arena"
     )
     args = parser.parse_args()
     failed = False

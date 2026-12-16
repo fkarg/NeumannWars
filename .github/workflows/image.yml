@@ -1,4 +1,4 @@
-name: NeumannWars image
+name: VonNeumannWars image
 
 on:
   pull_request:
