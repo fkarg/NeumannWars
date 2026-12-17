@@ -414,3 +414,63 @@ async fn each_bot_on_the_same_ip_has_its_own_input_budget() {
     .unwrap();
     task.abort();
 }
+
+#[tokio::test]
+async fn tournament_holds_roster_until_ready_and_never_sends_planets() {
+    timeout(Duration::from_secs(4), async {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let task = tokio::spawn(server::tournament(
+            listener,
+            2,
+            NonZeroU16::new(1).unwrap(),
+            9123,
+        ));
+        let mut a = TcpStream::connect(addr).await.unwrap();
+        let mut b = TcpStream::connect(addr).await.unwrap();
+        prompt(&mut a).await.unwrap();
+        prompt(&mut b).await.unwrap();
+        a.write_all(b"b 9\n").await.unwrap();
+        assert_eq!(a.read_u32_le().await.unwrap(), 1);
+        assert_eq!(a.read_u32_le().await.unwrap(), 0);
+        assert!(
+            timeout(Duration::from_millis(100), a.read_u8())
+                .await
+                .is_err()
+        );
+        b.write_all(b"b 9\n").await.unwrap();
+        assert_eq!(b.read_u32_le().await.unwrap(), 1);
+        assert_eq!(b.read_u32_le().await.unwrap(), 1);
+        let roster = positions(&mut a, 2).await.unwrap();
+        assert_eq!(roster, positions(&mut b, 2).await.unwrap());
+        let result = task.await.unwrap().unwrap();
+        assert_eq!(result["ticks"], 60);
+        assert_eq!(result["seed"], 9123);
+        assert_eq!(result["wells"].as_array().unwrap().len(), 24);
+        assert_eq!(result["players"].as_array().unwrap().len(), 2);
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn disconnected_tournament_bot_invalidates_the_match() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let task = tokio::spawn(server::tournament(
+        listener,
+        2,
+        NonZeroU16::new(1).unwrap(),
+        9123,
+    ));
+    let a = TcpStream::connect(addr).await.unwrap();
+    let _b = TcpStream::connect(addr).await.unwrap();
+    drop(a);
+    assert!(
+        timeout(Duration::from_secs(2), task)
+            .await
+            .unwrap()
+            .unwrap()
+            .is_err()
+    );
+}

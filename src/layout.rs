@@ -1,4 +1,5 @@
 use crate::trajectory::Well;
+use rand::Rng;
 
 // sqrt(2,000,000 * aspect) and sqrt(2,000,000 / aspect), at 16:9.
 pub(crate) const SIZE: [f64; 2] = [1885.6180831641268, 1060.6601717798212];
@@ -11,12 +12,12 @@ pub(crate) struct Layout {
 }
 
 impl Layout {
-    pub fn new() -> Self {
+    pub fn new(rng: &mut impl Rng) -> Self {
         loop {
             let mut wells: Vec<Well> = Vec::with_capacity(24);
             while wells.len() < 24 {
-                let radius = rand::random_range(20.0..=40.0);
-                let position = SIZE.map(|side| rand::random_range(radius..=side - radius));
+                let radius = rng.random_range(20.0..=40.0);
+                let position = SIZE.map(|side| rng.random_range(radius..=side - radius));
                 if wells
                     .iter()
                     .all(|w| distance(position, w.position) > radius + w.radius)
@@ -53,7 +54,7 @@ impl Layout {
         }
     }
 
-    pub fn spawn(&self, others: &[[f64; 2]]) -> [f64; 2] {
+    pub fn spawn(&self, rng: &mut impl Rng, others: &[[f64; 2]]) -> [f64; 2] {
         let band = self.min_potential..=self.min_potential + 40.0;
         let field = |point| {
             if others.iter().any(|&p| distance(p, point) <= 208.0) {
@@ -62,7 +63,7 @@ impl Layout {
             potential(&self.wells, point, 4.0)
         };
         for _ in 0..4096 {
-            let point = SIZE.map(|side| rand::random_range(0.0..=side));
+            let point = SIZE.map(|side| rng.random_range(0.0..=side));
             if field(point).is_some_and(|value| band.contains(&value)) {
                 return point;
             }
@@ -146,7 +147,7 @@ mod tests {
 
     #[test]
     fn twelve_players_fit_without_overlaps_at_comparable_potentials() {
-        let layout = Layout::new();
+        let layout = Layout::new(&mut rand::rng());
         assert_eq!(layout.wells.len(), 24);
         for (index, well) in layout.wells.iter().enumerate() {
             assert!((20.0..=40.0).contains(&well.radius));
@@ -160,7 +161,7 @@ mod tests {
 
         let mut players = Vec::new();
         for _ in 0..12 {
-            let point = layout.spawn(&players);
+            let point = layout.spawn(&mut rand::rng(), &players);
             for (p, side) in point.into_iter().zip(SIZE) {
                 assert!((0.0..=side).contains(&p));
             }
@@ -186,7 +187,7 @@ mod tests {
             min_potential: 1000.0,
         };
         let other = [208.0, 0.0];
-        let point = layout.spawn(&[other]);
+        let point = layout.spawn(&mut rand::rng(), &[other]);
         assert!(distance(point, other) > 208.0);
         assert!(distance(point, [20.0, 20.0]) > 24.0);
     }

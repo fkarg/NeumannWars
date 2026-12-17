@@ -1,3 +1,4 @@
+use rand::{Rng, SeedableRng, rngs::StdRng};
 use std::{collections::BTreeMap, num::NonZeroU16};
 
 use serde::Serialize;
@@ -76,7 +77,17 @@ pub enum Update {
     Repositioned { player: u32, position: [f32; 2] },
 }
 
+#[derive(Serialize)]
+pub(crate) struct Hit {
+    pub step: u64,
+    pub killer: u32,
+    pub victim: u32,
+    pub points: u32,
+}
+
 pub struct Arena {
+    rng: StdRng,
+    pub(crate) hits: Option<Vec<Hit>>,
     pub clock: RoundClock,
     pub tick: u64,
     layout: Layout,
@@ -86,10 +97,22 @@ pub struct Arena {
 
 impl Arena {
     pub fn new(play_seconds: NonZeroU16, end_card_seconds: u16) -> Self {
+        Self::with_rng(play_seconds, end_card_seconds, StdRng::from_os_rng())
+    }
+
+    pub(crate) fn tournament(play_seconds: NonZeroU16, seed: u64) -> Self {
+        let mut arena = Self::with_rng(play_seconds, 0, StdRng::seed_from_u64(seed));
+        arena.hits = Some(Vec::new());
+        arena
+    }
+
+    fn with_rng(play_seconds: NonZeroU16, end_card_seconds: u16, mut rng: StdRng) -> Self {
         Self {
             clock: RoundClock::new(play_seconds, end_card_seconds),
             tick: 0,
-            layout: Layout::new(),
+            layout: Layout::new(&mut rng),
+            rng,
+            hits: None,
             players: BTreeMap::new(),
             slots: (0..CAPACITY)
                 .map(|_| std::array::from_fn(|_| Slot::default()))
@@ -106,7 +129,7 @@ impl Arena {
     }
 
     pub fn add_player(&mut self, id: u32) {
-        let position = spawn(&self.layout, &self.players, id);
+        let position = spawn(&mut self.rng, &self.layout, &self.players, id);
         self.players.insert(
             id,
             Player {
@@ -254,7 +277,7 @@ impl Arena {
         self.clock.step();
         if self.clock.round() != round {
             self.tick = 0;
-            self.layout = Layout::new();
+            self.layout = Layout::new(&mut self.rng);
             for id in self.players.keys().copied().collect::<Vec<_>>() {
                 let name = std::mem::take(&mut self.players.get_mut(&id).unwrap().name);
                 self.remove_player(id);
@@ -330,15 +353,27 @@ impl Arena {
     }
 
     fn hit(&mut self, owner: u32, id: u32, updates: &mut Vec<Update>) {
+        let points = if owner == id {
+            0
+        } else {
+            1 + u32::from(self.players[&id].bonus)
+        };
+        if let Some(hits) = &mut self.hits {
+            hits.push(Hit {
+                step: self.tick,
+                killer: owner,
+                victim: id,
+                points,
+            });
+        }
         if owner != id {
             let reward = self.players[&id].energy / 2.0;
-            let points = 1 + u32::from(self.players[&id].bonus);
             let shooter = self.players.get_mut(&owner).unwrap();
             shooter.score += points;
             shooter.energy += reward;
         }
         self.clear_traces(id);
-        let position = spawn(&self.layout, &self.players, id);
+        let position = spawn(&mut self.rng, &self.layout, &self.players, id);
         let target = self.players.get_mut(&id).unwrap();
         let origin = target.position;
         target.deaths += 1;
@@ -347,7 +382,8 @@ impl Arena {
         target.energy = START_ENERGY;
         target.pending_aim = None;
         for _ in 0..10 {
-            self.launch(id, rand::random_range(0.0..=360.0), Some(origin), updates);
+            let angle = self.rng.random_range(0.0..=360.0);
+            self.launch(id, angle, Some(origin), updates);
         }
         updates.push(Update::Repositioned {
             player: id,
@@ -356,18 +392,39 @@ impl Arena {
     }
 }
 
-fn spawn(layout: &Layout, players: &BTreeMap<u32, Player>, id: u32) -> [f64; 2] {
+fn spawn(rng: &mut StdRng, layout: &Layout, players: &BTreeMap<u32, Player>, id: u32) -> [f64; 2] {
     let others: Vec<_> = players
         .values()
         .filter(|p| p.id != id)
         .map(|p| p.position)
         .collect();
-    layout.spawn(&others)
+    layout.spawn(rng, &others)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn seeded_tournaments_repeat_geometry_and_credit_real_hits() {
+        let mut a = Arena::tournament(NonZeroU16::new(2).unwrap(), 53);
+        let mut b = Arena::tournament(NonZeroU16::new(2).unwrap(), 53);
+        for id in 0..4 {
+            a.add_player(id);
+            b.add_player(id);
+            assert_eq!(a.players[&id].position, b.players[&id].position);
+        }
+        for (x, y) in a.wells().iter().zip(b.wells()) {
+            assert_eq!((x.position, x.radius), (y.position, y.radius));
+        }
+        a.player(1).unwrap().bonus = true;
+        a.hit(0, 1, &mut vec![]);
+        a.hit(0, 0, &mut vec![]);
+        let hits = a.hits.as_ref().unwrap();
+        assert_eq!((hits[0].killer, hits[0].victim, hits[0].points), (0, 1, 2));
+        assert_eq!(hits[1].points, 0);
+        assert_eq!(a.players[&0].score, 2);
+    }
 
     #[test]
     fn a_long_flight_records_the_full_legacy_trace_budget() {

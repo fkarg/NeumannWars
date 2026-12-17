@@ -30,6 +30,14 @@ Shots can travel up to 500 units beyond the visible board. Traces hold up to 2,0
 
 The simulation owns the 60 Hz round clock. A separate worker encodes snapshots for the browser streams and replay recorder. A short stall can trigger up to five ticks of catch-up. A longer backlog is discarded.
 
+## Run a tournament
+
+The [local tournament runner](scripts/tournament/README.md) starts a separate
+seeded server for each round, launches a roster of bots and checks the final
+scores against individual hits. Tournament games withhold planet data and
+start when all bots have negotiated. The interactive server above still sends
+planet data.
+
 ## Host an arena
 
 Build from this checkout on the host. The image runs the headless server as an unprivileged user.

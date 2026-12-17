@@ -85,6 +85,7 @@ struct Link {
     idle_ticks: u32,
     output: mpsc::Sender<Vec<u8>>,
     failed: bool,
+    blind: bool,
 }
 
 impl Link {
@@ -111,6 +112,7 @@ impl Link {
             idle_ticks: 0,
             output,
             failed: false,
+            blind: false,
         };
         link.send(WELCOME.to_vec());
         Ok(link)
@@ -178,24 +180,8 @@ pub async fn run(
             _ = sleep_until(ticks.next) => {
                 for _ in 0..ticks.take_due(Instant::now()) {
                     network_tick += 1;
-                    // One bounded, nonblocking read per slot. A second batch
-                    // must not replace the first aim before this step fires it.
-                    for id in 0..CAPACITY {
-                        let Some(link) = links.get_mut(&id) else { continue };
-                        let lines = link.read_tick(network_tick, arena.clock.phase() == Phase::Playing);
-                        if link.failed {
-                            leave(&mut arena, &mut links, id);
-                            continue;
-                        }
-                        for line in lines {
-                            process_line(&mut arena, &mut links, id, &line);
-                            let Some(link) = links.get(&id) else { break };
-                            if link.failed {
-                                leave(&mut arena, &mut links, id);
-                                break;
-                            }
-                        }
-                    }
+                    let playing = arena.clock.phase() == Phase::Playing;
+                    read_commands(&mut arena, &mut links, network_tick, playing);
                     let updates = arena.step_with_round_end(|arena| publisher.capture(arena, true));
                     for update in updates {
                         broadcast_update(&arena, &mut links, update);
@@ -214,6 +200,105 @@ pub async fn run(
                 let position = arena.player(id).unwrap().position.map(|x| x as f32);
                 broadcast(&mut links, &Event::Position(id, position));
                 links.insert(id, link);
+            }
+        }
+    }
+}
+
+fn read_commands(
+    arena: &mut Arena,
+    links: &mut BTreeMap<u32, Link>,
+    network_tick: u64,
+    playing: bool,
+) {
+    // One bounded, nonblocking read per slot. A second batch
+    // must not replace the first aim before this step fires it.
+    for id in 0..CAPACITY {
+        let Some(link) = links.get_mut(&id) else {
+            continue;
+        };
+        let lines = link.read_tick(network_tick, playing);
+        if link.failed {
+            leave(arena, links, id);
+            continue;
+        }
+        for line in lines {
+            process_line(arena, links, id, &line);
+            let Some(link) = links.get(&id) else { break };
+            if link.failed {
+                leave(arena, links, id);
+                break;
+            }
+        }
+    }
+}
+
+/// Run a fixed roster on loopback. Seat order follows connection order.
+/// Simulation time stays frozen until every connection has entered bot mode.
+pub async fn tournament(
+    listener: TcpListener,
+    count: u32,
+    seconds: NonZeroU16,
+    seed: u64,
+) -> io::Result<serde_json::Value> {
+    use serde_json::json;
+    let mut arena = Arena::tournament(seconds, seed);
+    let mut links = BTreeMap::new();
+    for id in 0..count {
+        let (socket, _) = timeout(Duration::from_secs(30), listener.accept()).await??;
+        let mut link = Link::new(socket, InputBudget::new(0))?;
+        link.blind = true;
+        links.insert(id, link);
+        arena.add_player(id);
+        println!("SEAT {id}");
+    }
+    drop(listener);
+    let spawns: Vec<_> = arena.players().map(|p| p.position).collect();
+    let mut ticks = TickSchedule::new(Instant::now());
+    let mut network_tick = 0;
+    let mut started = None;
+    loop {
+        sleep_until(ticks.next).await;
+        for _ in 0..ticks.take_due(Instant::now()) {
+            network_tick += 1;
+            read_commands(&mut arena, &mut links, network_tick, started.is_some());
+            if links.len() != count as usize {
+                return Err(io::Error::other("entrant disconnected"));
+            }
+            if links.values().any(|l| l.version == 0) {
+                if started.is_some() || network_tick > 30 * TICKS_PER_SECOND as u64 {
+                    return Err(io::Error::other("entrant outside bot mode"));
+                }
+                continue;
+            }
+            // Release the roster to all bots together so the first connection
+            // cannot aim while a slower entrant is still negotiating.
+            if started.is_none() {
+                for player in arena.players() {
+                    broadcast(
+                        &mut links,
+                        &Event::Position(player.id, player.position.map(|x| x as f32)),
+                    );
+                }
+                started = Some(Instant::now());
+                continue;
+            }
+            let start = started.unwrap();
+            let mut result = None;
+            let updates = arena.step_with_round_end(|a| {
+                let players: Vec<_> = a
+                    .players()
+                    .map(|p| json!({"slot":p.id,"name":p.name,"points":p.score,"deaths":p.deaths}))
+                    .collect();
+                result = Some(json!({"seed":seed, "seconds":seconds, "ticks":a.tick,
+                    "wall_ms":start.elapsed().as_millis(), "spawns":spawns,
+                    "players":players,"hits":a.hits,"wells":a.wells()}));
+            });
+            if let Some(result) = result {
+                return Ok(result);
+            }
+            for update in updates {
+                broadcast_update(&arena, &mut links, update);
             }
         }
     }
@@ -298,6 +383,9 @@ fn process_line(arena: &mut Arena, links: &mut BTreeMap<u32, Link>, id: u32, lin
             link.version = if link.version == 0 { version } else { 0 };
             link.event(&Event::Mode(id));
             link.event(&Event::Identity(id));
+            if link.blind {
+                return;
+            }
             link.event(&Event::Planets(arena.wells()));
             for player in arena.players() {
                 link.event(&Event::Position(
