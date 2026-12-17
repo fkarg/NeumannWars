@@ -67,3 +67,42 @@ layout with a new lineup, score the two runs separately.
 python3 -B -m unittest discover -s scripts/tournament
 cargo test --locked
 ```
+
+## Parallel runs and paired comparisons
+
+Add `--jobs 2` to run two matches concurrently. Each uses its own loopback
+port and working directory. No display, viewer, virtual framebuffer or
+interactive terminal is required. Choose headless commands for the bots too.
+
+For pinned Linux runs with two bots, use `--cpu-lanes '0,1,2;3,4,5'`
+in place of `--jobs`. Each list runs one game at a time. The server uses
+the last CPU and seats split the preceding CPUs equally in order. Pick
+distinct physical cores from the supervisor's affinity mask. Pinning needs
+`taskset` and Linux CPU topology data.
+
+Create `runs/pilot/PAUSED` to drain active games and stop scheduling.
+Wait for the runner to exit. Repeat the original command with `--resume`
+to clear the marker and finish the run. Only run one supervisor per output
+directory. The runner checks the roster, working directory, server path,
+schedule and CPU allocation against `plan.json`. Keep the executables
+unchanged yourself. It preserves incomplete attempts under `interrupted-*`
+and skips completed matches.
+
+For a paired experiment, change the executable or arguments while keeping
+entrant names and order fixed. Run the same schedule in a fresh directory.
+
+```sh
+python3 scripts/tournament/compare.py runs/pilot runs/candidate
+```
+
+The JSON shows candidate minus baseline for each entrant in kills and points
+per simulated minute. Wins count positive differences, ties count zeroes and
+losses count negative differences. The comparison checks the scores and
+requires matching seed sets, seats, durations, planet layouts and spawns.
+Keep CPU budgets and server builds consistent across runs.
+
+## Historical tools
+
+The [legacy folder](legacy/README.md) contains the original C referee
+campaigns and their analysis tools. Only those historical matches need the
+C server and its display infrastructure.
