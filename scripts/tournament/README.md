@@ -50,7 +50,10 @@ isolation against a bot inspecting the seed or other processes.
 Each `main-bNNNN` directory records the ordered roster, initial positions, final referee planet layout,
 seed, elapsed time, tick count, final scores and every hit with its zero-based
 step and points. Slot numbers identify entrants even if their wire names
-differ. The scorer checks the hit ledger against final points and deaths.
+differ. The result also contains a `summary` with the arena's per-session
+statistics in slot order. It is null if nobody fired. Use the ordered roster
+for entrant identity, since the summary uses unverified in-game names.
+The scorer checks the hit ledger against final points and deaths.
 Native rates use simulated playing minutes. The report directory
 `score-main` contains per-round rows, a hit CSV and a Markdown report with
 rates, Plackett–Luce rankings, paired point differences and a kill matrix.

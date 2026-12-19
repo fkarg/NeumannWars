@@ -51,11 +51,13 @@ async fn positions(socket: &mut TcpStream, count: usize) -> io::Result<Vec<[f32;
 async fn v8_and_v9_clients_receive_shots_and_a_new_round_over_tcp() {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
-    let server = tokio::spawn(server::run(
+    let server = tokio::spawn(server::run_until(
         listener,
         Spectators::new(true),
         NonZeroU16::new(2).unwrap(),
         0,
+        server::MapVisibility::Training,
+        std::future::pending(),
     ));
     timeout(Duration::from_secs(5), async {
         let mut v8 = TcpStream::connect(address).await?;
@@ -209,7 +211,6 @@ async fn version_zero_enters_legacy_bot_mode_and_can_toggle_back() {
         socket.write_all(b"b 0\n").await?;
         assert_eq!(socket.read_u32_le().await?, 1);
         assert_eq!(socket.read_u32_le().await?, 0);
-        planets(&mut socket).await?;
         let x = positions(&mut socket, 1).await?[0][0];
 
         let angle = if x < SIZE[0] / 2.0 { 180 } else { 0 };
@@ -249,7 +250,6 @@ async fn a_command_batch_reports_energy_before_launching_its_last_aim() {
         socket.write_all(b"b 9\n").await?;
         assert_eq!(socket.read_u32_le().await?, 1);
         assert_eq!(socket.read_u32_le().await?, 0);
-        planets(&mut socket).await?;
         positions(&mut socket, 1).await?;
 
         // A second read used to overwrite the first aim before either
@@ -303,7 +303,6 @@ async fn v9_can_launch_a_probe_from_rest_without_spending_energy() {
         socket.write_all(b"b 9\n").await?;
         assert_eq!(socket.read_u32_le().await?, 1);
         assert_eq!(socket.read_u32_le().await?, 0);
-        planets(&mut socket).await?;
         positions(&mut socket, 1).await?;
 
         socket.write_all(b"v 0\n0\nu\n").await?;
@@ -342,7 +341,14 @@ async fn a_scoreless_solo_shot_becomes_public_only_after_the_last_playing_tick()
     let address = listener.local_addr().unwrap();
     let spectators = Spectators::new(false);
     let watch = spectators.router();
-    let task = tokio::spawn(server::run(listener, spectators, NonZeroU16::MIN, 0));
+    let task = tokio::spawn(server::run_until(
+        listener,
+        spectators,
+        NonZeroU16::MIN,
+        0,
+        server::MapVisibility::Training,
+        std::future::pending(),
+    ));
     let latest = || {
         watch.clone().oneshot(
             Request::get("/watch/replay/latest")
@@ -433,7 +439,6 @@ async fn each_bot_on_the_same_ip_has_its_own_input_budget() {
         second.write_all(&batch).await?;
         assert_eq!(second.read_u32_le().await?, 1);
         assert_eq!(second.read_u32_le().await?, 1);
-        planets(&mut second).await?;
         assert_eq!(second.read_u32_le().await?, 3);
         assert_eq!(second.read_u32_le().await?, 1);
         Ok::<(), io::Error>(())
@@ -483,6 +488,37 @@ async fn tournament_holds_roster_until_ready_and_never_sends_planets() {
 }
 
 #[tokio::test]
+async fn tournament_statistics_use_the_same_slots_and_scores_as_the_referee() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let task = tokio::spawn(server::tournament(listener, 2, NonZeroU16::MIN, 7));
+    let mut a = TcpStream::connect(address).await.unwrap();
+    let mut b = TcpStream::connect(address).await.unwrap();
+    prompt(&mut a).await.unwrap();
+    prompt(&mut b).await.unwrap();
+    a.write_all(b"b 9\nn Alpha\nv 0\n0\n").await.unwrap();
+    b.write_all(b"b 9\nn Bravo\n").await.unwrap();
+    let result = timeout(Duration::from_secs(3), task)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    let summary = &result["summary"];
+    assert_eq!(summary["format"], "tournament");
+    assert_eq!(summary["map_visible"], false);
+    assert_eq!(summary["ticks"], 60);
+    assert_eq!(summary["players"][0]["shots"], 1);
+    assert_eq!(summary["players"][0]["name"], "Alpha");
+    assert_eq!(summary["players"][1]["shots"], 0);
+    for i in 0..2 {
+        assert_eq!(summary["players"][i]["id"], result["players"][i]["slot"]);
+        for key in ["points", "deaths"] {
+            assert_eq!(summary["players"][i][key], result["players"][i][key]);
+        }
+    }
+}
+
+#[tokio::test]
 async fn disconnected_tournament_bot_invalidates_the_match() {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
@@ -502,4 +538,81 @@ async fn disconnected_tournament_bot_invalidates_the_match() {
             .unwrap()
             .is_err()
     );
+}
+
+#[tokio::test]
+async fn default_arena_sends_roster_without_map_even_after_rollover() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let task = tokio::spawn(server::run(
+        listener,
+        Spectators::new(false),
+        NonZeroU16::MIN,
+        0,
+    ));
+    timeout(Duration::from_secs(3), async {
+        let mut bot = TcpStream::connect(address).await.unwrap();
+        prompt(&mut bot).await.unwrap();
+        bot.write_all(b"b 9\n").await.unwrap();
+        assert_eq!(bot.read_u32_le().await.unwrap(), 1);
+        assert_eq!(bot.read_u32_le().await.unwrap(), 0);
+        positions(&mut bot, 1).await.unwrap();
+        positions(&mut bot, 1).await.unwrap();
+        bot.write_all(b"u\n").await.unwrap();
+        assert_eq!(bot.read_u32_le().await.unwrap(), 8);
+    })
+    .await
+    .unwrap();
+    task.abort();
+}
+
+#[tokio::test]
+async fn end_card_reveals_finished_map_only_and_allows_late_handshake() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let task = tokio::spawn(server::run_until(
+        listener,
+        Spectators::new(false),
+        NonZeroU16::MIN,
+        1,
+        server::MapVisibility::EndCard,
+        std::future::pending(),
+    ));
+    timeout(Duration::from_secs(4), async {
+        let mut bot = TcpStream::connect(address).await.unwrap();
+        prompt(&mut bot).await.unwrap();
+        bot.write_all(b"b 9\n").await.unwrap();
+        assert_eq!(bot.read_u32_le().await.unwrap(), 1);
+        assert_eq!(bot.read_u32_le().await.unwrap(), 0);
+        positions(&mut bot, 1).await.unwrap();
+        let finished = planets(&mut bot).await.unwrap();
+        let mut late = TcpStream::connect(address).await.unwrap();
+        prompt(&mut late).await.unwrap();
+        late.write_all(b"b 9\n").await.unwrap();
+        assert_eq!(late.read_u32_le().await.unwrap(), 1);
+        assert_eq!(late.read_u32_le().await.unwrap(), 1);
+        assert_eq!(planets(&mut late).await.unwrap(), finished);
+        positions(&mut late, 2).await.unwrap();
+        positions(&mut late, 2).await.unwrap();
+        late.write_all(b"u\n").await.unwrap();
+        assert_eq!(late.read_u32_le().await.unwrap(), 8);
+    })
+    .await
+    .unwrap();
+    task.abort();
+}
+
+#[tokio::test]
+async fn embedded_blind_arena_rejects_a_full_live_feed_before_publication() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let result = server::run_until(
+        listener,
+        Spectators::new(true),
+        NonZeroU16::MIN,
+        0,
+        server::MapVisibility::Blind,
+        std::future::ready(()),
+    )
+    .await;
+    assert_eq!(result.unwrap_err().kind(), io::ErrorKind::InvalidInput);
 }

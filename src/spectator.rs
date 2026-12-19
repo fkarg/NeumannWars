@@ -94,7 +94,12 @@ impl Spectators {
         self.replays.writer(self.activity.clone())
     }
 
+    pub(crate) fn full_live(&self) -> bool {
+        self.full.is_some()
+    }
+
     pub(crate) fn publisher(self) -> io::Result<Publisher> {
+        let full_live = self.full_live();
         let (frames, mut pending) = mpsc::channel::<Snapshot>(4);
         thread::Builder::new()
             .name("spectator-encoding".into())
@@ -108,7 +113,7 @@ impl Spectators {
                     }
                 }
             })?;
-        Ok(Publisher { frames })
+        Ok(Publisher { frames, full_live })
     }
 
     pub fn router(&self) -> Router {
@@ -175,7 +180,7 @@ struct Snapshot {
     tick: u64,
     players: Vec<PublicPlayer>,
     traces: Vec<Trace>,
-    full: FullScene,
+    full: Option<FullScene>,
 }
 
 impl Snapshot {
@@ -197,7 +202,7 @@ impl Snapshot {
             round: *round,
             tick: *tick,
             scene: Scene {
-                full: Some(full),
+                full: full.as_ref(),
                 ..scene
             },
         };
@@ -213,6 +218,7 @@ impl Snapshot {
 }
 
 pub(crate) struct Publisher {
+    full_live: bool,
     frames: mpsc::Sender<Snapshot>,
 }
 
@@ -233,7 +239,7 @@ impl Publisher {
                 })
                 .collect(),
             traces: arena.traces().cloned().collect(),
-            full: FullScene {
+            full: self.full_live.then(|| FullScene {
                 wells: arena.wells().to_vec(),
                 shots: arena.in_flight().cloned().collect(),
                 scores: arena
@@ -242,7 +248,7 @@ impl Publisher {
                     .collect(),
                 end_card: arena.clock.phase() == Phase::EndCard,
                 ticks_remaining: arena.clock.ticks_remaining(),
-            },
+            }),
         });
     }
 }
@@ -255,7 +261,10 @@ mod tests {
     #[test]
     fn slow_live_viewer_does_not_block_the_simulation() {
         let (frames, mut pending) = mpsc::channel(1);
-        let publisher = Publisher { frames };
+        let publisher = Publisher {
+            frames,
+            full_live: false,
+        };
         let mut arena = Arena::new(NonZeroU16::MIN, 0);
         publisher.capture(&arena);
         arena.step();

@@ -101,10 +101,10 @@ impl Replays {
 
     async fn read<T: Send + 'static>(
         &self,
-        query: impl FnOnce(&History) -> rusqlite::Result<T> + Send + 'static,
+        query: impl FnOnce(&mut History) -> rusqlite::Result<T> + Send + 'static,
     ) -> Result<T, StatusCode> {
         let db = self.db.clone();
-        tokio::task::spawn_blocking(move || query(&db.lock().unwrap()))
+        tokio::task::spawn_blocking(move || query(&mut db.lock().unwrap()))
             .await
             .map_err(internal)?
             .map_err(internal)
@@ -161,7 +161,7 @@ async fn totals(State(state): State<Replays>) -> Result<impl IntoResponse, Statu
     state.read(History::totals).await.map(Json)
 }
 async fn records(State(state): State<Replays>) -> Result<impl IntoResponse, StatusCode> {
-    state.read(History::records).await.map(Json)
+    state.read(|db| db.records()).await.map(Json)
 }
 async fn replay(State(state): State<Replays>, Id(id): Id<i64>) -> Result<Response, StatusCode> {
     state.playback(Some(id)).await

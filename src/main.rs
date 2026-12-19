@@ -3,6 +3,7 @@ use std::{env, io, net::SocketAddr, num::NonZeroU16, path::PathBuf};
 use axum::{Json, Router, response::Html, routing::get};
 use neumannwars::{round_clock::DEFAULT_END_CARD_SECONDS, server, spectator::Spectators};
 use serde::Serialize;
+use server::MapVisibility;
 
 const HELP: &str = "VonNeumannWars
   --bots ADDRESS          Bot TCP listener (default 127.0.0.1:3490)
@@ -10,6 +11,8 @@ const HELP: &str = "VonNeumannWars
   --round-seconds NUMBER  Playing time per round (default 300)
   --end-card-seconds N    Results screen duration (default 10, 0 to skip)
   --history PATH         SQLite game history (default neumannwars.sqlite3, :memory: to disable persistence)
+  --send-planets         Training mode with live maps for bots and viewers
+  --reveal-on-end-card   Send the finished map to bots during the end card only
   --bot-view-only        Disable full live viewing";
 
 struct Options {
@@ -19,6 +22,7 @@ struct Options {
     end_card_seconds: u16,
     full_live: bool,
     history: PathBuf,
+    visibility: MapVisibility,
 }
 
 impl Options {
@@ -29,6 +33,7 @@ impl Options {
             round_seconds: NonZeroU16::new(300).unwrap(),
             end_card_seconds: DEFAULT_END_CARD_SECONDS,
             full_live: true,
+            visibility: MapVisibility::Blind,
             history: "neumannwars.sqlite3".into(),
         };
         let mut args = env::args().skip(1);
@@ -48,10 +53,21 @@ impl Options {
                 "--round-seconds" => options.round_seconds = value()?.parse()?,
                 "--end-card-seconds" => options.end_card_seconds = value()?.parse()?,
                 "--history" => options.history = value()?.into(),
+                "--send-planets" | "--reveal-on-end-card" => {
+                    if options.visibility != MapVisibility::Blind {
+                        return Err("select only one map disclosure option".into());
+                    }
+                    options.visibility = if flag == "--send-planets" {
+                        MapVisibility::Training
+                    } else {
+                        MapVisibility::EndCard
+                    };
+                }
                 "--bot-view-only" => options.full_live = false,
                 _ => return Err(format!("unknown option {flag}").into()),
             }
         }
+        options.full_live &= options.visibility == MapVisibility::Training;
         Ok(Some(options))
     }
 }
@@ -109,7 +125,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     };
 
     tokio::select! {
-        result = server::run_until(bots, spectators, options.round_seconds, options.end_card_seconds, shutdown) => result?,
+        result = server::run_until(bots, spectators, options.round_seconds, options.end_card_seconds, options.visibility, shutdown) => result?,
         result = axum::serve(web, watch) => result?,
     }
     Ok(())

@@ -76,6 +76,14 @@ impl InputBudget {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Default)]
+pub enum MapVisibility {
+    #[default]
+    Blind,
+    EndCard,
+    Training,
+}
+
 struct Link {
     reader: OwnedReadHalf,
     partial: Vec<u8>,
@@ -85,7 +93,8 @@ struct Link {
     idle_ticks: u32,
     output: mpsc::Sender<Vec<u8>>,
     failed: bool,
-    blind: bool,
+    tournament: bool,
+    visibility: MapVisibility,
 }
 
 impl Link {
@@ -112,7 +121,8 @@ impl Link {
             idle_ticks: 0,
             output,
             failed: false,
-            blind: false,
+            tournament: false,
+            visibility: MapVisibility::Blind,
         };
         link.send(WELCOME.to_vec());
         Ok(link)
@@ -173,6 +183,7 @@ pub async fn run(
         spectators,
         play_seconds,
         end_card_seconds,
+        MapVisibility::Blind,
         std::future::pending(),
     )
     .await
@@ -184,8 +195,15 @@ pub async fn run_until(
     spectators: Spectators,
     play_seconds: NonZeroU16,
     end_card_seconds: u16,
+    visibility: MapVisibility,
     shutdown: impl Future<Output = ()>,
 ) -> io::Result<()> {
+    if spectators.full_live() && visibility != MapVisibility::Training {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "blind play requires bot-only live viewing",
+        ));
+    }
     tokio::pin!(shutdown);
     let mut listener = Some(listener);
     let mut arena = Arena::new(play_seconds, end_card_seconds);
@@ -195,7 +213,7 @@ pub async fn run_until(
     let activity = spectators.activity.clone();
     let history = spectators.history_writer()?;
     let publisher = spectators.publisher()?;
-    arena.start_recording();
+    arena.start_recording("arena", visibility == MapVisibility::Training);
     publisher.capture(&arena);
     activity.lock().unwrap().ready = true;
 
@@ -225,14 +243,20 @@ pub async fn run_until(
                         finish(&mut arena);
                         arena.reset_empty_round();
                     }
-                    if listener.is_none() && (arena.tick == 0 || arena.clock.phase() == Phase::EndCard) {
+                    if listener.is_none() && arena.tick == 0 {
                         break 'serve;
                     }
                     if arena.tick == 0 {
-                        arena.start_recording();
+                        arena.start_recording("arena", visibility == MapVisibility::Training);
                     }
                     for update in updates {
                         broadcast_update(&arena, &mut links, update);
+                    }
+                    if playing && arena.clock.phase() == Phase::EndCard && visibility == MapVisibility::EndCard {
+                        broadcast(&mut links, &Event::Planets(arena.wells()));
+                    }
+                    if listener.is_none() && arena.clock.phase() == Phase::EndCard {
+                        break 'serve;
                     }
                     if arena.tick.is_multiple_of(6) {
                         publisher.capture(&arena);
@@ -246,7 +270,8 @@ pub async fn run_until(
                 let (socket, _) = accepted?;
                 let Some(id) = (0..CAPACITY).find(|id| !links.contains_key(id)) else { continue };
                 let budget = InputBudget::new(network_tick);
-                let Ok(link) = Link::new(socket, budget) else { continue };
+                let Ok(mut link) = Link::new(socket, budget) else { continue };
+                link.visibility = visibility;
                 if links.is_empty() {
                     ticks = TickSchedule::new(Instant::now());
                 }
@@ -311,7 +336,7 @@ pub async fn tournament(
     for id in 0..count {
         let (socket, _) = timeout(Duration::from_secs(30), listener.accept()).await??;
         let mut link = Link::new(socket, InputBudget::new(0))?;
-        link.blind = true;
+        link.tournament = true;
         links.insert(id, link);
         arena.add_player(id);
         println!("SEAT {id}");
@@ -344,6 +369,7 @@ pub async fn tournament(
                         &Event::Position(player.id, player.position.map(|x| x as f32)),
                     );
                 }
+                arena.start_recording("tournament", false);
                 started = Some(Instant::now());
                 continue;
             }
@@ -354,9 +380,16 @@ pub async fn tournament(
                     .players()
                     .map(|p| json!({"slot":p.id,"name":p.name,"points":p.score,"deaths":p.deaths}))
                     .collect();
-                result = Some(json!({"seed":seed, "seconds":seconds, "ticks":a.tick,
+                let summary = a
+                    .recording
+                    .take()
+                    .and_then(|r| r.finish(a.tick))
+                    .map(|game| game.summary());
+                result = Some(
+                    json!({"summary":summary,"seed":seed, "seconds":seconds, "ticks":a.tick,
                     "wall_ms":start.elapsed().as_millis(), "spawns":spawns,
-                    "players":players,"hits":a.hits,"wells":a.wells()}));
+                    "players":players,"hits":a.hits,"wells":a.wells()}),
+                );
             });
             if let Some(result) = result {
                 return Ok(result);
@@ -393,10 +426,10 @@ fn broadcast_update(arena: &Arena, links: &mut BTreeMap<u32, Link>, update: Upda
                     &Event::Position(player.id, player.position.map(|x| x as f32)),
                 );
                 // Rollover interleaves each slot's own planet frame with the roster.
-                links
-                    .get_mut(&player.id)
-                    .unwrap()
-                    .event(&Event::Planets(arena.wells()));
+                let link = links.get_mut(&player.id).unwrap();
+                if link.visibility == MapVisibility::Training {
+                    link.event(&Event::Planets(arena.wells()));
+                }
             }
         }
     }
@@ -447,10 +480,15 @@ fn process_line(arena: &mut Arena, links: &mut BTreeMap<u32, Link>, id: u32, lin
             link.version = if link.version == 0 { version } else { 0 };
             link.event(&Event::Mode(id));
             link.event(&Event::Identity(id));
-            if link.blind {
+            if link.tournament {
                 return;
             }
-            link.event(&Event::Planets(arena.wells()));
+            if link.visibility == MapVisibility::Training
+                || (link.visibility == MapVisibility::EndCard
+                    && arena.clock.phase() == Phase::EndCard)
+            {
+                link.event(&Event::Planets(arena.wells()));
+            }
             for player in arena.players() {
                 link.event(&Event::Position(
                     player.id,

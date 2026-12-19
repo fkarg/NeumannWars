@@ -1,6 +1,6 @@
 # VonNeumannWars
 
-A headless Rust arena for NewtonWars bots, with a separate read-only browser viewer. Each round generates 24 planets. Players spawn in a common gravitational potential range, at least 208 units apart. The server sends bots the planet layout on connection and at round changes.
+A headless Rust arena for NewtonWars bots, with a separate read-only browser viewer. Each round generates 24 planets. Players spawn in a common gravitational potential range, at least 208 units apart. By default, the server withholds the planet layout during play from both bots and live viewers.
 
 ## Run locally
 
@@ -8,7 +8,15 @@ A headless Rust arena for NewtonWars bots, with a separate read-only browser vie
 cargo run --release --locked
 ```
 
-Connect bots to `127.0.0.1:3490` and open <http://127.0.0.1:8080/> to watch. The full view shows the wells and active shots. Bot view shows player positions and completed trajectories. Full live viewing is an honor system. Keep the projector view away from bots that are playing.
+Connect bots to `127.0.0.1:3490` and open <http://127.0.0.1:8080/> to watch. The default live view shows player positions and completed trajectories.
+
+| Mode | Bot protocol | Live viewer |
+| --- | --- | --- |
+| Default | Roster without planets | Bot view only |
+| `--reveal-on-end-card` | Send the finished map when the end card starts, including to bots negotiating during it. No reveal if the end card is skipped. | Bot view only |
+| `--send-planets` | Training with planets on negotiation and rollover | Full view with planets and active shots, plus bot view |
+
+Choose at most one map flag. Add `--bot-view-only` to training to disable the full live endpoint. Completed replays always include the map.
 
 The default round lasts 300 seconds and the end card lasts 10 seconds. Bots can launch shots and spend energy during the end card. Flight pauses and the next round clears outstanding shots. For a short arena with the longer end card, run:
 
@@ -16,17 +24,21 @@ The default round lasts 300 seconds and the end card lasts 10 seconds. Bots can 
 cargo run --release --locked -- --round-seconds 60 --end-card-seconds 20
 ```
 
-Use `--bot-view-only` to disable the full live endpoint. Set `--bots` and `--web` to the addresses the host should listen on. Both default to loopback. Run with `--help` for the available settings.
+Set `--bots` and `--web` to the addresses the host should listen on. Both default to loopback. Run with `--help` for the available settings.
 
 ## History and replays
 
 **Last round** opens the most recent saved game. **History** lists completed games with at least one deliberate launch during play, even a zero-speed shot. Empty rounds, pending aims and end-card launches alone leave no entry. Expand a game for scores or open its replay to change speed, seek and share a link such as `/?game=42&tick=1800`. A linked tick opens paused. The amber replay view always includes the full map, even with `--bot-view-only`. Return to **Live** for the current round.
 
-**Records** links each high score to its exact replay tick. Records cover games with a retained replay. All-time totals also include expired games, grouped by display name and round length. Names are unverified. A session uses its name at first launch or death, or its last playing name if neither occurred. Reconnecting starts another session. Anonymous and blank names appear in game results only.
+**Records** links each high score to its exact replay tick. Records cover games with a retained replay. All-time totals also include expired games, grouped by display name, format, live map visibility and configured round length. Earlier summaries use visible-map arena rules and elapsed duration. Names are unverified. A session uses its name at first launch or death, or its last playing name if neither occurred. Reconnecting starts another session. Anonymous and blank names appear in game results only.
 
 - Accuracy divides deliberate opponent hits by deliberate launches. Debris kills contribute to kills and points. Self-hits count as deaths.
 - Rates use connected playing time. Global ratios use pooled counts. A dash means the denominator was zero. Opponents, time played and player counts affect comparisons.
 - Distance sums deliberate shots' travel over physics substeps. Hit rewards track energy received from opponents. Replaced, disconnected and still-flying shots count toward shots fired.
+
+Select a player in a game or the records table for details. Each deliberate shot belongs to the quarter in which it launched, even if it landed later. Quarters follow scheduled time, including in games cut short by disconnects. Check the shot counts before comparing percentages. In-flight and replaced shots have only travelled part of their potential distance.
+
+Per-game details include accuracy by speed and distance, shot outcomes, energy lost at the cap, opponent sessions, time to first kill, best streak and fastest revenge against the last killer before another death. Mean and median lifetimes include only lives ending in death. Posthumous kills count deliberate shots that outlive the shooter. The Pacifist record measures peak end-of-tick energy in a session with no deliberate launches.
 
 ### Storage and HTTP
 
@@ -63,8 +75,7 @@ The first TCP player starts the 60 Hz clock. When the last player leaves, the se
 The [local tournament runner](scripts/tournament/README.md) starts a separate
 seeded server for each round, launches a roster of bots and checks the final
 scores against individual hits. Tournament games withhold planet data and
-start when all bots have negotiated. The interactive server above still sends
-planet data.
+start when all bots have negotiated. The referee includes the same player statistics in played match results.
 
 ### Roadmap
 
@@ -88,7 +99,7 @@ docker run -d --name neumannwars --restart unless-stopped --read-only \
 
 Bots connect directly to TCP port 3490 on the host. For public browser viewing, route an HTTPS hostname at its root to HTTP on `127.0.0.1:8080`. Keep response buffering off for the server-sent event streams under `/watch/`. The bot port and browser hostname serve separate protocols.
 
-Append server flags after the image name. For example, append `--bot-view-only --end-card-seconds 20` to restrict the live view and use a longer end card. The named volume persists history across container replacements.
+Append server flags after the image name. For example, append `--reveal-on-end-card --end-card-seconds 20` to show bots the finished map during a longer end card. The named volume persists history across container replacements.
 
 ### Kubernetes deployment and scale-to-zero
 
@@ -136,7 +147,7 @@ bots behind one IP and omits local C administration commands.
 Start an empty NewtonWars instance on localhost port 3490. Use `-roundtime 4 -sendplanets 1` for a short reference round with planet broadcasts. Start VonNeumannWars on a different port, then run the probe from another terminal.
 
 ```sh
-cargo run --release --locked -- --bots 127.0.0.1:3491 --round-seconds 4
+cargo run --release --locked -- --bots 127.0.0.1:3491 --round-seconds 4 --send-planets
 ```
 
 ```sh

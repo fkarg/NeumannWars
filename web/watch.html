@@ -29,6 +29,8 @@
     h1 { font-size: clamp(1.3rem, 3vw, 1.65rem); letter-spacing: -.045em; }
     h1 span { color: var(--accent); }
     h2 { font-size: 1.25rem; }
+    h3 { font-size: 1rem; margin: 1rem 0 .4rem; overflow-wrap: anywhere; }
+    select { max-width: 100%; }
     a { color: var(--accent); text-underline-offset: .2em; }
     nav a { padding: .3rem .6rem; color: var(--dim); text-decoration: none; }
     nav a[aria-current] { color: var(--accent); text-decoration: underline; text-underline-offset: .45rem; }
@@ -59,18 +61,31 @@
     #players li::before { content: "●"; margin-right: .4em; font-size: .8em; }
     .note { margin: .55rem 0 1rem; }
     article { border-top: 1px solid var(--line); padding: .65rem 0; }
+    article.row { align-items: baseline; }
     details { flex: 1; min-width: 0; }
+    details[open] { flex-basis: 100%; }
     summary { cursor: pointer; gap: .4rem 1rem; }
     summary::before { content: "▸"; color: var(--dim); }
     details[open] summary::before { content: "▾"; }
     summary span { font-size: .9rem; }
     summary .leader { color: var(--accent); overflow-wrap: anywhere; }
     .scroll { overflow-x: auto; }
+    .scores > .scroll { max-height: 45vh; }
+    .scores > .scroll thead { position: sticky; top: 0; background: #101520; }
     table { width: 100%; border-collapse: collapse; margin: .75rem 0; white-space: nowrap; font-size: .9rem; }
     th, td { padding: .5rem .65rem; text-align: right; border-bottom: 1px solid var(--line); }
     th { font-weight: 500; }
     :is(th,td):first-child { text-align: left; }
     tbody tr:hover { background: #192334; }
+    .stats { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 18rem), 1fr)); gap: .75rem; }
+    .stats section { min-width: 0; padding: .75rem; background: #151e2c; border-radius: .45rem; }
+    .stats h4 { color: var(--accent); margin: 0 0 .5rem; }
+    .stats table, .stats dl { font-size: .85rem; margin: 0; }
+    .stats :is(th,td) { padding: .35rem; }
+    .stats dl { display: grid; grid-template-columns: 1fr auto; gap: .25rem .75rem; }
+    .stats dt { color: var(--dim); }
+    .stats dd { margin: 0; text-align: right; }
+    .stats .note { margin-bottom: 0; font-size: .8rem; }
     #older { display: inline-block; margin-top: .6rem; }
     @media (max-width: 42rem) {
       main { padding-top: .75rem; }
@@ -320,16 +335,120 @@
       return scroll;
     }
 
-    const metrics = ['Deaths','K/D','Debris kills','Shots','Hits','Accuracy','Shots/min',
-                     'Energy spent','Energy/min','Hit rewards','Distance','Distance/shot'];
-    function statistics(p) {
-      return [
-        p.deaths, p.deaths ? (p.kills / p.deaths).toFixed(2) : '—',
-        p.debris_kills, p.shots, p.hits, p.shots ? `${(100 * p.hits / p.shots).toFixed(1)}%` : '—',
-        (3600 * p.shots / p.playing_ticks).toFixed(1),
-        p.energy_spent.toFixed(1), (3600 * p.energy_spent / p.playing_ticks).toFixed(1),
-        p.energy_earned.toFixed(1), Math.round(p.distance), p.shots ? (p.distance / p.shots).toFixed(1) : '—'
-      ];
+    function duration(ticks) {
+      const time = clock(Math.floor(ticks / 60));
+      return ticks % 60 ? time + ((ticks % 60) / 60).toFixed(2).slice(1) : time;
+    }
+
+    function rules({format = 'arena', map_visible = true, duration_ticks, ticks}) {
+      const mode = format[0].toUpperCase() + format.slice(1);
+      return `${mode} · ${map_visible ? 'Map visible' : 'Blind'} · ${duration(duration_ticks ?? ticks)}`;
+    }
+
+    const accuracy = p => p.shots ? `${(100 * p.hits / p.shots).toFixed(1)}%` : '—';
+    const seconds = ticks => ticks == null ? '—' : `${(ticks / 60).toFixed(2)} s`;
+    const perMinute = (n, p) => p.playing_ticks ? (3600 * n / p.playing_ticks).toFixed(1) : '—';
+
+    function playerStats(p, sessionNames, link) {
+      const grid = element('div', '');
+      grid.className = 'stats';
+      function panel(title, content, note) {
+        const card = document.createElement('section');
+        card.append(element('h4', title), content);
+        if (note) {
+          const caption = element('p', note);
+          caption.className = 'note';
+          card.append(caption);
+        }
+        grid.append(card);
+      }
+      function facts(title, pairs, note) {
+        const list = document.createElement('dl');
+        for (const [label, value] of pairs) {
+          if (value == null) continue;
+          const item = document.createElement('dd');
+          item.append(value);
+          list.append(element('dt', label), item);
+        }
+        panel(title, list, note);
+      }
+      function breakdown(title, bins, labels, note) {
+        const rows = bins.map((bin, i) => [labels[i], bin.shots, bin.hits, accuracy(bin)]);
+        panel(title, table(['Range','Shots','Hits','Accuracy'], rows), note);
+      }
+      if (p.quarters) {
+        breakdown('Accuracy by quarter', p.quarters, ['Q1','Q2','Q3','Q4'],
+          'A hit counts in the quarter when the bot fired. The quarters cover the scheduled round.');
+      }
+      facts('Energy', [
+        ['Spent', p.energy_spent.toFixed(1)], ['Spent per minute', perMinute(p.energy_spent, p)],
+        ['Spent per kill', p.kills ? (p.energy_spent / p.kills).toFixed(1) : '—'],
+        ['Hit rewards', p.energy_earned.toFixed(1)], ['Lost at capacity', p.energy_wasted?.toFixed(1)]
+      ]);
+      facts('Combat', [
+        ['Debris kills', p.debris_kills], ['Self-hits', link(p.self_hits, p.self_hits_tick)],
+        ['Deaths per minute', perMinute(p.deaths, p)],
+        ['Kills after death', link(p.posthumous_kills, p.posthumous_kills_tick)],
+        ['Best kill streak', link(p.kill_streak, p.kill_streak_tick)],
+        ['Planet hits', sessionNames ? null : p.planet_hits]
+      ]);
+      facts('Flight distance', [
+        ['Total', Math.round(p.distance)], ['Per shot', p.shots ? (p.distance / p.shots).toFixed(1) : '—'],
+        ['Longest hit', link(p.longest_hit?.toFixed(1), p.longest_hit_tick)],
+        ['Longest miss', link(p.longest_miss?.toFixed(1), p.longest_miss_tick)]
+      ], 'Distance follows each deliberate shot along its path.');
+      if (!sessionNames) return grid;
+      facts('Shot outcomes', [
+        ['Opponent hits', p.hits], ['Self-hits', p.shot_self_hits], ['Planet hits', link(p.planet_hits, p.planet_hits_tick)],
+        ['Escaped', p.escapes], ['Reached trace limit', p.limits], ['Replaced', p.overwritten],
+        ['Lost on exit', p.disconnected], ['In flight at end', p.unfinished]
+      ], 'Excludes debris.');
+      if (p.by_speed) {
+        breakdown('Accuracy by launch speed', p.by_speed, ['<10','10–<20','≥20']);
+        breakdown('Accuracy by flight distance', p.by_distance, ['<500','500–<1500','≥1500']);
+        facts('Timing', [
+          ['First kill after joining', link(seconds(p.first_kill_ticks), p.first_kill_tick)],
+          ['Fastest revenge', link(seconds(p.revenge_ticks), p.revenge_tick)],
+          ['Mean lifetime', seconds(p.mean_life_ticks)], ['Median lifetime', seconds(p.median_life_ticks)]
+        ], 'Lifetimes include only completed lives.');
+      }
+      if (p.opponents?.length) {
+        panel('Opponents', table(['Player','Kills','Deaths'],
+          p.opponents.map(o => [sessionNames[o.session], o.kills, o.deaths])));
+      }
+      return grid;
+    }
+
+    function scoreboard(players, game) {
+      const box = document.createElement('div');
+      box.className = 'scores';
+      const detail = document.createElement('div');
+      const sessionNames = game?.summary.players.map((p, i) => `#${i + 1} ${p.name}`);
+      function link(value, tick) {
+        if (!game?.available || !tick) return value;
+        const a = element('a', value);
+        a.href = `?game=${game.id}&tick=${tick}`;
+        a.title = `Watch at tick ${tick}`;
+        return a;
+      }
+      const buttons = players.map(p => {
+        const label = game ? sessionNames[p.session] : p.name;
+        const button = element('button', label);
+        button.onclick = () => {
+          for (const b of buttons) b.setAttribute('aria-pressed', String(b === button));
+          detail.replaceChildren(element('h3', label), playerStats(p, sessionNames, link));
+        };
+        return button;
+      });
+      const rows = players.map((p, i) => [
+        buttons[i], ...(!game ? [p.games] : []), link(p.points, p.points_tick), link(p.kills, p.kills_tick),
+        p.deaths, p.deaths ? (p.kills / p.deaths).toFixed(2) : '—', p.shots, p.hits,
+        accuracy(p), perMinute(p.shots, p), duration(p.playing_ticks)
+      ]);
+      box.append(table([...(game ? ['Session'] : ['Player','Games']), 'Points','Kills','Deaths','K/D',
+                        'Shots','Hits','Accuracy','Shots/min','Played'], rows), detail);
+      buttons[0]?.onclick();
+      return box;
     }
 
     function match({id, ended_at, available, summary}) {
@@ -337,10 +456,12 @@
       row.className = 'row';
       const details = document.createElement('details');
       const heading = document.createElement('summary');
-      const participants = [...summary.players].sort((a, b) => b.points - a.points);
+      const participants = summary.players.map((p, session) => ({...p, session})).sort((a, b) => b.points - a.points);
       const date = new Date(ended_at * 1000).toLocaleString(undefined, {dateStyle:'medium',timeStyle:'short'});
+      const elapsed = summary.ticks < summary.duration_ticks ? ` · ${duration(summary.ticks)} played` : '';
       heading.append(element('strong', `Game #${id}`), element('span', date),
-        element('span', `${clock(summary.ticks / 60)} · ${summary.players.length === 1 ? 'Solo' : summary.players.length + ' players'}`));
+        element('span', rules(summary) + elapsed),
+        element('span', participants.length === 1 ? 'Solo' : `${participants.length} sessions`));
       const top = participants[0];
       if (top?.points) {
         const name = participants[1]?.points === top.points ? 'Tie' : top.name;
@@ -351,20 +472,7 @@
       details.append(heading);
       details.ontoggle = () => {
         if (!details.open || details.querySelector('table')) return;
-        function atRecord(value, tick) {
-          if (!available || !tick) return value;
-          const link = element('a', value);
-          link.href = `?game=${id}&tick=${tick}`;
-          link.title = `Watch at tick ${tick}`;
-          return link;
-        }
-        const rows = participants.map(p => [
-          p.name, atRecord(p.points, p.points_tick), atRecord(p.kills, p.kills_tick),
-          ...statistics(p), atRecord(Math.round(p.longest_hit), p.longest_hit_tick),
-          atRecord(p.self_hits, p.self_hits_tick), p.overwritten, p.disconnected, p.unfinished
-        ]);
-        details.append(table(['Player','Points','Kills',...metrics,'Longest hit','Self-hits',
-                              'Replaced','Lost on exit','In flight at end'], rows));
+        details.append(scoreboard(participants, {id, available, summary}));
       };
       const replay = available ? element('a', 'Watch replay') : element('span', 'Replay expired');
       if (available) replay.href = `?game=${id}`;
@@ -373,32 +481,55 @@
       return row;
     }
 
+    function recordsView(results, best, totals) {
+      const labels = {
+        points: 'Most points', kills: 'Most kills', longest_hit: 'Longest hit',
+        pacifist_energy: 'Pacifist (peak energy without firing)', kill_streak: 'Best kill streak', self_hits: 'Own worst enemy (self-hits)',
+        posthumous_kills: 'Posthumous menace (kills after death)',
+        planet_hits: 'Newton’s favourite (planet hits)', longest_miss: 'Orbital enthusiast (longest miss)'
+      };
+      const options = [...new Set([...best, ...totals].map(rules))];
+      if (!options.length) {
+        results.textContent = 'No named players yet.';
+        return;
+      }
+      const label = element('label', 'Compare games ');
+      const select = document.createElement('select');
+      for (const option of options) select.append(element('option', option));
+      label.append(select);
+      const content = document.createElement('div');
+      results.replaceChildren(label, content);
+      select.onchange = () => {
+        const matches = row => rules(row) === options[select.selectedIndex];
+        const rows = best.filter(matches).map(r => {
+          const link = element('a', `Game #${r.game} · ${clock(Math.floor(r.tick / 60))}`);
+          link.href = `?game=${r.game}&tick=${r.tick}`;
+          return [labels[r.metric] ?? r.metric, r.name, r.value.toLocaleString(), link];
+        });
+        content.replaceChildren(rows.length ? table(['Record','Player','Value','Replay'], rows)
+          : element('p', 'No records with a replay in this group.'));
+        const players = totals.filter(matches);
+        if (!players.length) return;
+        const note = element('p', 'Includes expired replays. Names are unverified and opponents vary. Newer statistics only cover games that recorded them. Select a player for details.');
+        note.className = 'note';
+        content.append(element('h3', 'All games by display name'), note, scoreboard(players));
+      };
+      select.onchange();
+    }
+
     async function archive(records) {
       $('watch').hidden = true;
       $('archive').hidden = false;
       $(records ? 'records' : 'history').setAttribute('aria-current','page');
-      document.querySelector('h2').textContent = records ? 'Arena records' : 'Match history';
+      document.querySelector('h2').textContent = records ? 'Records' : 'Match history';
       document.querySelector('.note').textContent = records
         ? 'Best individual rounds with a replay. Jump to the tick where the record was set.'
-        : 'Select a game to see its scores. Accuracy counts opponent hits from deliberate shots. Debris is excluded.';
+        : 'Select a game, then a player for details. Accuracy counts opponent hits from deliberate shots. Debris is excluded.';
       const results = $('results');
       try {
         if (records) {
-          const labels = {points: 'Most points', kills: 'Most kills', longest_hit: 'Longest hit', self_hits: 'Own worst enemy (self-hits)'};
-          const best = await get('/api/records');
-          results.replaceChildren(table(['Record','Player','Value','Replay'], best.map(r => {
-            const link = element('a', `Game #${r.game} · ${clock(Math.floor(r.tick / 60))}`);
-            link.href = `?game=${r.game}&tick=${r.tick}`;
-            return [labels[r.metric] ?? r.metric, r.name, r.value.toLocaleString(), link];
-          })));
-          if (best.length === 0) results.textContent = 'No records yet.';
-          const totals = await get('/api/totals');
-          if (totals.length) {
-            results.append(element('h3', 'All games by display name'),
-              element('p', 'Includes expired replays. Names are unverified. Opponents vary, even at the same round length.'),
-              table(['Player','Round length','Games','Points','Kills',...metrics,'Self-hits'],
-                totals.map(p => [p.name, clock(p.ticks / 60), p.games, p.points, p.kills, ...statistics(p), p.self_hits])));
-          }
+          const [best, totals] = await Promise.all([get('/api/records'), get('/api/totals')]);
+          recordsView(results, best, totals);
         } else {
           const before = Number(query.get('before'));
           const games = await get(before ? `/api/games?before=${before}` : '/api/games');

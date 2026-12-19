@@ -1,13 +1,24 @@
 use std::path::Path;
 
-use rusqlite::{Connection, OptionalExtension, Result, Transaction, params};
+use rusqlite::{Connection, OptionalExtension, Result, Transaction, TransactionBehavior, params};
 use serde_json::{Value, json};
 
-const METRICS: [&str; 4] = ["points", "kills", "longest_hit", "self_hits"];
+const METRICS: [&str; 9] = [
+    "points",
+    "kills",
+    "longest_hit",
+    "self_hits",
+    "posthumous_kills",
+    "kill_streak",
+    "planet_hits",
+    "longest_miss",
+    "pacifist_energy",
+];
 
 pub(crate) struct History {
     db: Connection,
     budget: u64,
+    cached_totals: Option<(i64, Vec<Value>)>,
 }
 
 impl History {
@@ -34,16 +45,28 @@ impl History {
                 tick INTEGER NOT NULL,
                 PRIMARY KEY (game, metric)
              );
-             CREATE INDEX IF NOT EXISTS leaders ON bests(metric, score DESC, game DESC);",
+             CREATE INDEX IF NOT EXISTS leaders ON bests(metric, score DESC, game DESC);
+             -- Older summaries came from visible-map interactive arenas.
+             CREATE TEMP VIEW contexts AS
+             SELECT id, summary, coalesce(summary ->> 'format', 'arena') AS format,
+                    coalesce(summary ->> 'map_visible', 1) AS map_visible,
+                    coalesce(summary ->> 'duration_ticks', summary ->> 'ticks') AS ticks
+             FROM games;",
         )?;
-        let tx = db.transaction()?;
+        let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
         prune(&tx, budget)?;
         tx.commit()?;
-        Ok(Self { db, budget })
+        Ok(Self {
+            db,
+            budget,
+            cached_totals: None,
+        })
     }
 
     pub(crate) fn save(&mut self, summary: &str, compressed: &[u8]) -> Result<i64> {
-        let tx = self.db.transaction()?;
+        let tx = self
+            .db
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
         let size = compressed.len() as u64;
         tx.execute(
             "INSERT INTO games(bytes, summary) VALUES (?, ?)",
@@ -99,40 +122,68 @@ impl History {
         ).optional()
     }
 
-    pub(crate) fn totals(&self) -> Result<Vec<Value>> {
+    pub(crate) fn totals(&mut self) -> Result<Vec<Value>> {
+        // Summaries are append-only, including when a replay expires.
+        let latest = self
+            .db
+            .query_row("SELECT coalesce(max(id), 0) FROM games", [], |row| {
+                row.get::<_, i64>(0)
+            })?;
+        if let Some((id, totals)) = &self.cached_totals
+            && *id == latest
+        {
+            return Ok(totals.clone());
+        }
         let mut stmt = self.db.prepare(
             "SELECT json_object(
-                'name', value ->> 'name', 'ticks', summary ->> 'ticks',
-                'games', count(DISTINCT games.id),
+                'name', value ->> 'name', 'ticks', ticks, 'format', format,
+                'map_visible', json(iif(map_visible, 'true', 'false')),
+                'games', count(DISTINCT contexts.id),
                 'playing_ticks', sum(value ->> 'playing_ticks'),
                 'points', sum(value ->> 'points'), 'kills', sum(value ->> 'kills'),
                 'deaths', sum(value ->> 'deaths'), 'shots', sum(value ->> 'shots'),
                 'hits', sum(value ->> 'hits'), 'debris_kills', sum(value ->> 'debris_kills'),
                 'energy_spent', sum(value ->> 'energy_spent'), 'distance', sum(value ->> 'distance'),
-                'energy_earned', sum(value ->> 'energy_earned'), 'self_hits', sum(value ->> 'self_hits'))
-             FROM games, json_each(summary, '$.players')
+                'energy_earned', sum(value ->> 'energy_earned'), 'self_hits', sum(value ->> 'self_hits'),
+                'energy_wasted', sum(value ->> 'energy_wasted'),
+                'planet_hits', sum(value ->> 'planet_hits'),
+                'posthumous_kills', sum(value ->> 'posthumous_kills'),
+                'quarters', CASE WHEN count(value ->> 'quarters') > 0 THEN json_array(
+                    json_object('shots', sum(value ->> '$.quarters[0].shots'), 'hits', sum(value ->> '$.quarters[0].hits')),
+                    json_object('shots', sum(value ->> '$.quarters[1].shots'), 'hits', sum(value ->> '$.quarters[1].hits')),
+                    json_object('shots', sum(value ->> '$.quarters[2].shots'), 'hits', sum(value ->> '$.quarters[2].hits')),
+                    json_object('shots', sum(value ->> '$.quarters[3].shots'), 'hits', sum(value ->> '$.quarters[3].hits'))
+                ) END)
+             FROM contexts, json_each(summary, '$.players')
              WHERE trim(value ->> 'name') NOT IN ('Anonymous', '')
-             GROUP BY summary ->> 'ticks', value ->> 'name'
-             ORDER BY summary ->> 'ticks' DESC, value ->> 'name'",
+             GROUP BY format, map_visible, ticks, value ->> 'name'
+             ORDER BY format, map_visible, ticks DESC, value ->> 'name'",
         )?;
-        stmt.query_map([], |row| json_column(row, 0))?.collect()
+        let totals = stmt
+            .query_map([], |row| json_column(row, 0))?
+            .collect::<Result<Vec<_>>>()?;
+        self.cached_totals = Some((latest, totals.clone()));
+        Ok(totals)
     }
 
     pub(crate) fn records(&self) -> Result<Vec<Value>> {
         let mut stmt = self.db.prepare(
-            "SELECT json_object('metric', metric, 'value', score, 'name', name, 'game', game, 'tick', tick)
-             FROM bests WHERE metric = ? ORDER BY score DESC, game DESC LIMIT 1",
+            "WITH ranked AS (
+                SELECT metric, score, name, game, tick, format, map_visible, ticks,
+                       row_number() OVER (
+                           PARTITION BY format, map_visible, ticks, metric
+                           ORDER BY score DESC, game DESC
+                       ) AS place
+                FROM bests JOIN contexts ON contexts.id = bests.game
+             )
+             SELECT json_object('metric', metric, 'value', score, 'name', name, 'game', game,
+                                'tick', tick, 'format', format, 'ticks', ticks,
+                                'map_visible', json(iif(map_visible, 'true', 'false')))
+             FROM ranked JOIN json_each(?) ON value = metric
+             WHERE place = 1 ORDER BY format, map_visible, ticks DESC, key",
         )?;
-        let mut records = Vec::new();
-        for metric in METRICS {
-            if let Some(record) = stmt
-                .query_row([metric], |row| json_column(row, 0))
-                .optional()?
-            {
-                records.push(record);
-            }
-        }
-        Ok(records)
+        stmt.query_map([json!(METRICS).to_string()], |row| json_column(row, 0))?
+            .collect()
     }
 }
 
@@ -258,11 +309,34 @@ mod tests {
     }
 
     #[test]
+    fn parallel_writers_share_the_replay_budget_and_keep_every_summary() {
+        let path =
+            std::env::temp_dir().join(format!("neumannwars-{}.sqlite3", rand::random::<u64>()));
+        let mut history = History::open(&path, 3).unwrap();
+        history.save("{}", b"old").unwrap();
+        let start = std::sync::Barrier::new(4);
+        std::thread::scope(|scope| {
+            for _ in 0..4 {
+                scope.spawn(|| {
+                    start.wait();
+                    History::open(&path, 3).unwrap().save("{}", b"x").unwrap();
+                });
+            }
+        });
+        let rows = history.list(None).unwrap();
+        assert_eq!(rows.len(), 5);
+        assert!(rows[..3].iter().all(|row| row["available"] == true));
+        assert!(rows[3..].iter().all(|row| row["available"] == false));
+        drop(history);
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
     fn records_use_the_best_named_player_and_link_to_an_available_replay() {
         let mut history = History::open(Path::new(":memory:"), 2).unwrap();
         history
             .save(
-                r#"{"players":[
+                r#"{"ticks":60,"players":[
                     {"name":"Anonymous","points":25,"points_tick":14},
                     {"name":"","points":18,"points_tick":13},
                     {"name":"Ada","points":9,"points_tick":15,"kills":6,"kills_tick":9},
@@ -273,7 +347,7 @@ mod tests {
             .unwrap();
         history
             .save(
-                r#"{"players":[
+                r#"{"ticks":60,"players":[
                     {"name":"Lin","points":8,"points_tick":33,"kills":7,"kills_tick":22,
                      "longest_hit":44.5,"longest_hit_tick":19,"self_hits":0,"self_hits_tick":0}
                 ]}"#,
@@ -283,14 +357,14 @@ mod tests {
         assert_eq!(
             history.records().unwrap(),
             vec![
-                json!({"metric":"points","value":9,"name":"Ada","game":1,"tick":15}),
-                json!({"metric":"kills","value":7,"name":"Lin","game":2,"tick":22}),
-                json!({"metric":"longest_hit","value":44.5,"name":"Lin","game":2,"tick":19}),
+                json!({"format":"arena","map_visible":true,"ticks":60,"metric":"points","value":9,"name":"Ada","game":1,"tick":15}),
+                json!({"format":"arena","map_visible":true,"ticks":60,"metric":"kills","value":7,"name":"Lin","game":2,"tick":22}),
+                json!({"format":"arena","map_visible":true,"ticks":60,"metric":"longest_hit","value":44.5,"name":"Lin","game":2,"tick":19}),
             ]
         );
         history
             .save(
-                r#"{"players":[{"name":"Eve","self_hits":2,"self_hits_tick":41}]}"#,
+                r#"{"ticks":60,"players":[{"name":"Eve","self_hits":2,"self_hits_tick":41}]}"#,
                 b"c",
             )
             .unwrap();
@@ -298,12 +372,31 @@ mod tests {
         assert_eq!(records.len(), 4);
         assert_eq!(
             records[0],
-            json!({"metric":"points","value":8,"name":"Lin","game":2,"tick":33})
+            json!({"format":"arena","map_visible":true,"ticks":60,"metric":"points","value":8,"name":"Lin","game":2,"tick":33})
         );
         assert_eq!(
             records[3],
-            json!({"metric":"self_hits","value":2,"name":"Eve","game":3,"tick":41})
+            json!({"format":"arena","map_visible":true,"ticks":60,"metric":"self_hits","value":2,"name":"Eve","game":3,"tick":41})
         );
+    }
+
+    #[test]
+    fn totals_follow_appends_from_this_and_other_writers() {
+        let path =
+            std::env::temp_dir().join(format!("neumannwars-{}.sqlite3", rand::random::<u64>()));
+        let mut reader = History::open(&path, 10).unwrap();
+        let summary = r#"{"ticks":60,"players":[{"name":"Ada","shots":5}]}"#;
+        assert!(reader.totals().unwrap().is_empty());
+        reader.save(summary, b"a").unwrap();
+        assert_eq!(reader.totals().unwrap()[0]["shots"], 5);
+        assert_eq!(reader.totals().unwrap()[0]["shots"], 5);
+        History::open(&path, 10)
+            .unwrap()
+            .save(summary, b"b")
+            .unwrap();
+        assert_eq!(reader.totals().unwrap()[0]["shots"], 10);
+        drop(reader);
+        std::fs::remove_file(path).unwrap();
     }
 
     #[test]
@@ -324,5 +417,67 @@ mod tests {
         assert_eq!(short["shots"], 8);
         assert_eq!(short["hits"], 2);
         assert_eq!(short["playing_ticks"], 120);
+        assert_eq!(short["format"], "arena");
+        assert_eq!(short["map_visible"], true);
+        assert_eq!(short["quarters"], Value::Null);
+        assert_eq!(short["planet_hits"], Value::Null);
+    }
+
+    #[test]
+    fn separate_records_and_totals_by_format_visibility_and_configured_duration() {
+        let mut history = History::open(Path::new(":memory:"), 5).unwrap();
+        for (format, visible, duration, points) in [
+            ("arena", false, 60, 2),
+            ("arena", false, 60, 1),
+            ("arena", true, 60, 3),
+            ("arena", false, 120, 4),
+            ("tournament", false, 60, 5),
+        ] {
+            let summary = json!({
+                "ticks":points + 5, "duration_ticks":duration, "format":format, "map_visible":visible,
+                "players":[{"name":"Ada","points":points,"points_tick":points,
+                    "energy_wasted":points,"planet_hits":points+1,"planet_hits_tick":3,
+                    "posthumous_kills":points+2,"posthumous_kills_tick":4,
+                    "kill_streak":points+3,"kill_streak_tick":5,
+                    "longest_miss":230.5,"longest_miss_tick":6,
+                    "quarters":[{"shots":points,"hits":0},{"shots":4,"hits":2},
+                        {"shots":3,"hits":1},{"shots":2,"hits":points.min(2)}]
+                }]
+            });
+            history.save(&summary.to_string(), b"a").unwrap();
+        }
+        let blind = |row: &&Value| {
+            row["format"] == "arena" && row["map_visible"] == false && row["ticks"] == 60
+        };
+        let totals = history.totals().unwrap();
+        assert_eq!(totals.len(), 4);
+        let pooled = totals.iter().find(blind).unwrap();
+        assert_eq!(pooled["energy_wasted"], 3);
+        assert_eq!(pooled["planet_hits"], 5);
+        assert_eq!(pooled["posthumous_kills"], 7);
+        assert_eq!(
+            pooled["quarters"],
+            json!([
+                {"shots":3,"hits":0},{"shots":8,"hits":4},{"shots":6,"hits":2},{"shots":4,"hits":3}
+            ])
+        );
+        let records = history.records().unwrap();
+        assert_eq!(records.len(), 20);
+        for (metric, score, game, tick) in [
+            ("points", json!(2), 1, 2),
+            ("planet_hits", json!(3), 1, 3),
+            ("posthumous_kills", json!(4), 1, 4),
+            ("kill_streak", json!(5), 1, 5),
+            ("longest_miss", json!(230.5), 2, 6),
+        ] {
+            let best = records
+                .iter()
+                .filter(blind)
+                .find(|r| r["metric"] == metric)
+                .unwrap();
+            assert_eq!(best["value"], score);
+            assert_eq!(best["game"], game);
+            assert_eq!(best["tick"], tick);
+        }
     }
 }

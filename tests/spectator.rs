@@ -208,6 +208,7 @@ async fn closing_admission_finishes_play_and_waits_for_sqlite() {
         spectators,
         NonZeroU16::MIN,
         10,
+        neumannwars::server::MapVisibility::Training,
         async { stop.await.unwrap() },
     ));
 
@@ -258,6 +259,7 @@ async fn last_departure_saves_partial_game_before_idle_shutdown() {
         spectators,
         NonZeroU16::new(300).unwrap(),
         10,
+        neumannwars::server::MapVisibility::Training,
         async { stop.await.unwrap() },
     ));
     tokio::time::timeout(Duration::from_secs(3), async {

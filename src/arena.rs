@@ -124,8 +124,14 @@ impl Arena {
         }
     }
 
-    pub(crate) fn start_recording(&mut self) {
-        let mut recording = Recorder::new(self.clock.round(), self.wells());
+    pub(crate) fn start_recording(&mut self, format: &'static str, map_visible: bool) {
+        let mut recording = Recorder::new(
+            self.clock.round(),
+            self.wells(),
+            self.clock.ticks_remaining(),
+            format,
+            map_visible,
+        );
         recording.sample(self.tick, &self.players);
         self.recording = Some(recording);
     }
@@ -287,7 +293,13 @@ impl Arena {
 
         // Launches spend the previous balance. Refilling happens before any hit resets.
         for player in self.players.values_mut() {
-            player.energy = (player.energy + ENERGY_REFILL_PER_TICK).min(ENERGY_CAP);
+            let refilled = player.energy + ENERGY_REFILL_PER_TICK;
+            player.energy = refilled.min(ENERGY_CAP);
+            if refilled > ENERGY_CAP
+                && let Some(r) = &mut self.recording
+            {
+                r.waste(player.id, refilled - ENERGY_CAP);
+            }
         }
 
         if self.clock.phase() == Phase::Playing {
@@ -772,6 +784,62 @@ mod tests {
 mod recording_tests {
     use super::*;
     #[test]
+    fn pacifist_requires_a_session_without_deliberate_launches() {
+        let mut a = Arena::tournament(NonZeroU16::MIN, 17);
+        a.add_player(0);
+        a.add_player(1);
+        a.start_recording("arena", false);
+        a.step();
+        a.queue_aim(0, 0.);
+        a.step();
+        let data = a
+            .recording
+            .take()
+            .unwrap()
+            .finish(a.tick)
+            .unwrap()
+            .summary();
+        let players = &data["players"];
+        assert_eq!(players[0]["pacifist_energy"], 0.);
+        assert_eq!(players[1]["pacifist_energy_tick"], 2);
+        assert!(players[1]["pacifist_energy"].as_f64().unwrap() > 20.06);
+    }
+
+    #[test]
+    fn partial_round_reports_configured_length_and_actual_cap_losses() {
+        let mut a = Arena::tournament(NonZeroU16::MIN, 17);
+        a.add_player(0);
+        a.player(0).unwrap().energy = ENERGY_CAP;
+        a.start_recording("tournament", false);
+        a.queue_aim(0, 0.);
+        a.step();
+        a.player(0).unwrap().energy = ENERGY_CAP - 0.01;
+        a.step();
+        a.step();
+        let game = a.recording.take().unwrap().finish(a.tick).unwrap();
+        let summary = game.summary();
+        assert_eq!(summary["duration_ticks"], 60);
+        assert_eq!(summary["ticks"], 3);
+        assert_eq!(summary["format"], "tournament");
+        assert_eq!(summary["map_visible"], false);
+        assert!(
+            (summary["players"][0]["energy_wasted"].as_f64().unwrap() - (2. / 30. - 0.01)).abs()
+                < 1e-10
+        );
+        let mut old = serde_json::to_value(game).unwrap();
+        for key in ["format", "map_visible", "duration_ticks"] {
+            old.as_object_mut().unwrap().remove(key);
+        }
+        old["players"][0]
+            .as_object_mut()
+            .unwrap()
+            .remove("quarters");
+        let archive = zstd::encode_all(serde_json::to_vec(&old).unwrap().as_slice(), 3).unwrap();
+        let restored = crate::recording::Game::unpack(&archive).unwrap();
+        assert_eq!(restored.render().unwrap().flights.len(), 1);
+    }
+
+    #[test]
     fn debris_replacing_a_moved_shot_omits_the_unsampled_final_position() {
         let mut a = Arena::tournament(NonZeroU16::MIN, 123);
         a.add_player(0);
@@ -780,7 +848,7 @@ mod recording_tests {
         a.player(0).unwrap().speed = 0.1;
         a.player(1).unwrap().position = [-200., 100.];
         a.player(1).unwrap().speed = 20.;
-        a.start_recording();
+        a.start_recording("tournament", false);
         for _ in 0..6 {
             a.queue_aim(0, 0.);
             a.step();
@@ -801,7 +869,7 @@ mod recording_tests {
     #[test]
     fn disconnect_and_slot_reuse_keep_separate_statistics() {
         let mut a = Arena::tournament(NonZeroU16::MIN, 123);
-        a.start_recording();
+        a.start_recording("tournament", false);
         a.add_player(0);
         a.player(0).unwrap().name = "First".into();
         a.player(0).unwrap().speed = 0.;
@@ -832,7 +900,7 @@ mod recording_tests {
         a.player(1).unwrap().position = [-180., 100.];
         a.slots[1][1].acceleration = [2.5, -1.25];
         a.player(0).unwrap().speed = 20.;
-        a.start_recording();
+        a.start_recording("tournament", false);
         a.queue_aim(0, 0.);
         a.step();
         let first = a.slots[1][1].active.as_ref().unwrap().trace.points.clone();
