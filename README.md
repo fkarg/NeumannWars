@@ -16,7 +16,35 @@ The default round lasts 300 seconds and the end card lasts 10 seconds. Bots can 
 cargo run --release --locked -- --round-seconds 60 --end-card-seconds 20
 ```
 
-Use `--bot-view-only` to disable the full live endpoint. The **Last round** button plays a full recording as soon as the round ends. The server keeps the latest recording in memory. Set `--bots` and `--web` to the addresses the host should listen on. Both default to loopback. Run with `--help` for the available settings.
+Use `--bot-view-only` to disable the full live endpoint. Set `--bots` and `--web` to the addresses the host should listen on. Both default to loopback. Run with `--help` for the available settings.
+
+## History and replays
+
+**Last round** opens the most recent saved game. **History** lists completed games with at least one deliberate launch during play, even a zero-speed shot. Empty rounds, pending aims and end-card launches alone leave no entry. Expand a game for scores or open its replay to change speed, seek and share a link such as `/?game=42&tick=1800`. A linked tick opens paused. The amber replay view always includes the full map, even with `--bot-view-only`. Return to **Live** for the current round.
+
+**Records** links each high score to its exact replay tick. Records cover games with a retained replay. All-time totals also include expired games, grouped by display name and round length. Names are unverified. A session uses its name at first launch or death, or its last playing name if neither occurred. Reconnecting starts another session. Anonymous and blank names appear in game results only.
+
+- Accuracy divides deliberate opponent hits by deliberate launches. Debris kills contribute to kills and points. Self-hits count as deaths.
+- Rates use connected playing time. Global ratios use pooled counts. A dash means the denominator was zero. Opponents, time played and player counts affect comparisons.
+- Distance sums deliberate shots' travel over physics substeps. Hit rewards track energy received from opponents. Replaced, disconnected and still-flying shots count toward shots fired.
+
+### Storage and HTTP
+
+The interactive server opens `neumannwars.sqlite3` in its working directory. Use `--history PATH` to choose another file or `--history :memory:` for a temporary archive. The worker compresses each completed game with zstd before one SQLite transaction. The arena keeps pending events in memory. A crash can lose a pending game. A full worker queue or write failure logs an error and drops that game.
+
+The oldest replay data expires first once compressed blobs would exceed 1.5 GB. This leaves roughly 500 MB of a 2 GB target for summaries, indexes and SQLite overhead. Summaries remain indefinitely, so monitor actual disk use. An individual replay larger than the budget keeps only its summary.
+
+Recordings store the map, roster changes and launches in order, including origin, angle, speed, slot, substep counts and outcome. Debris can inherit acceleration from before the game. The first use of a slot preserves that value when needed. The server reconstructs paths with the same Rust physics and checks the motion checksum before serving them. Keep the same architecture and physics version for playback. The archive stores neither velocity vectors nor sampled flight paths.
+
+| GET | Result |
+| --- | --- |
+| `/api/games` | Up to 50 newest summaries. Pass `?before=ID` for older entries. |
+| `/api/records` | Best named sessions with game IDs and ticks |
+| `/api/totals` | Cumulative counts by display name and round length |
+| `/api/games/{id}/replay` | Gzip-compressed JSON with reconstructed paths, launch parameters, distance and outcomes |
+| `/watch/replay/latest` | Same JSON for the newest available replay. This replaces the previous newline-delimited frames. |
+
+A missing or expired replay returns 404. One game can render at a time to bound memory use. A concurrent request gets 503 and can retry.
 
 ## Bot connections and game rules
 
@@ -28,7 +56,7 @@ Each probe rotates through 16 shot slots. Reusing an occupied slot replaces the 
 
 Shots can travel up to 500 units beyond the visible board. Traces hold up to 2,000 points. Shots use 25 integration steps per tick and record one point at the end of each tick or at the first integration sample inside a target.
 
-The simulation owns the 60 Hz round clock. A separate worker encodes snapshots for the browser streams and replay recorder. A short stall can trigger up to five ticks of catch-up. A longer backlog is discarded.
+The simulation owns the 60 Hz round clock. Separate workers encode live snapshots and archive completed games. A short stall can trigger up to five ticks of catch-up. A longer backlog is discarded.
 
 ## Run a tournament
 
@@ -38,6 +66,15 @@ scores against individual hits. Tournament games withhold planet data and
 start when all bots have negotiated. The interactive server above still sends
 planet data.
 
+### Roadmap
+
+The interactive archive currently covers one arena. The tournament runner retains its own results.
+
+1. Add session and admin controls for concurrent practice, duels and tournaments. Return a bot connection address and viewer link per session. Configure dummy count and strength. Keep map disclosure for training and experiments, with optional post-game disclosure.
+2. Connect tournament results to replay IDs. Reserve space for protected tournament games, records and selected outliers before enabling pinning.
+3. Benchmark bots against versioned reference opponents on shared seeds. Separate rankings by rules and map visibility, preserve ties and show rating uncertainty.
+4. Offer optional verified identities alongside anonymous play. Explore alternative bot transports and experimental maps with independent planet count, mass, radius or teleport events.
+
 ## Host an arena
 
 Build from this checkout on the host. The image runs the headless server as an unprivileged user.
@@ -45,12 +82,13 @@ Build from this checkout on the host. The image runs the headless server as an u
 ```sh
 docker build -t neumannwars .
 docker run -d --name neumannwars --restart unless-stopped --read-only \
+  -v neumannwars-history:/data \
   -p 3490:3490/tcp -p 127.0.0.1:8080:8080/tcp neumannwars
 ```
 
 Bots connect directly to TCP port 3490 on the host. For public browser viewing, route an HTTPS hostname at its root to HTTP on `127.0.0.1:8080`. Keep response buffering off for the server-sent event streams under `/watch/`. The bot port and browser hostname serve separate protocols.
 
-Append server flags after the image name. For example, append `--bot-view-only --end-card-seconds 20` to restrict the live view and use a longer end card. The latest replay is in memory and expires when the server restarts.
+Append server flags after the image name. For example, append `--bot-view-only --end-card-seconds 20` to restrict the live view and use a longer end card. The named volume persists history across container replacements.
 
 ## Verify
 

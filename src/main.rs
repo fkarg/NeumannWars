@@ -1,4 +1,4 @@
-use std::{env, io, net::SocketAddr, num::NonZeroU16};
+use std::{env, io, net::SocketAddr, num::NonZeroU16, path::PathBuf};
 
 use axum::{Json, Router, response::Html, routing::get};
 use neumannwars::{round_clock::DEFAULT_END_CARD_SECONDS, server, spectator::Spectators};
@@ -9,6 +9,7 @@ const HELP: &str = "VonNeumannWars
   --web ADDRESS           Browser HTTP listener (default 127.0.0.1:8080)
   --round-seconds NUMBER  Playing time per round (default 300)
   --end-card-seconds N    Results screen duration (default 10, 0 to skip)
+  --history PATH         SQLite game history (default neumannwars.sqlite3, :memory: to disable persistence)
   --bot-view-only        Disable full live viewing";
 
 struct Options {
@@ -17,6 +18,7 @@ struct Options {
     round_seconds: NonZeroU16,
     end_card_seconds: u16,
     full_live: bool,
+    history: PathBuf,
 }
 
 impl Options {
@@ -27,6 +29,7 @@ impl Options {
             round_seconds: NonZeroU16::new(300).unwrap(),
             end_card_seconds: DEFAULT_END_CARD_SECONDS,
             full_live: true,
+            history: "neumannwars.sqlite3".into(),
         };
         let mut args = env::args().skip(1);
         while let Some(flag) = args.next() {
@@ -44,6 +47,7 @@ impl Options {
                 "--web" => options.web = value()?.parse()?,
                 "--round-seconds" => options.round_seconds = value()?.parse()?,
                 "--end-card-seconds" => options.end_card_seconds = value()?.parse()?,
+                "--history" => options.history = value()?.into(),
                 "--bot-view-only" => options.full_live = false,
                 _ => return Err(format!("unknown option {flag}").into()),
             }
@@ -66,7 +70,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let bots = tokio::net::TcpListener::bind(options.bots).await?;
     let web = tokio::net::TcpListener::bind(options.web).await?;
-    let spectators = Spectators::new(options.full_live);
+    let spectators = Spectators::with_history(options.full_live, &options.history, 1_500_000_000)?;
     let watch = Router::new()
         .route(
             "/",

@@ -1,129 +1,134 @@
-use std::{
-    io::{self, Write},
-    sync::Arc,
-};
-
+//! Compression and SQLite writes run once per played round, off the arena thread.
+use crate::{history::History, recording::Game};
 use axum::{
-    Router,
-    body::Bytes,
-    extract::State,
+    Json, Router,
+    extract::{Path as Id, Query, State},
     http::{StatusCode, header},
-    response::IntoResponse,
+    response::{IntoResponse, Response},
     routing::get,
 };
 use flate2::{Compression, write::GzEncoder};
-use tokio::sync::{mpsc, watch};
+use serde::Deserialize;
+use std::{
+    io,
+    path::Path,
+    sync::{Arc, Mutex},
+};
+use tokio::sync::{Semaphore, mpsc};
 
-use crate::spectator::Packet;
-
-const MAX_COMPRESSED_BYTES: usize = 16 * 1024 * 1024;
-
-#[derive(Default)]
-struct BoundedBuffer(Vec<u8>);
-
-impl Write for BoundedBuffer {
-    fn write(&mut self, data: &[u8]) -> io::Result<usize> {
-        if data.len() > MAX_COMPRESSED_BYTES - self.0.len() {
-            return Err(io::Error::other("replay exceeds the storage limit"));
-        }
-        self.0.write(data)
-    }
-
-    fn flush(&mut self) -> io::Result<()> {
-        Ok(())
-    }
-}
-
-struct Recording {
-    frame: Arc<Packet>,
-    final_frame: bool,
-}
-
+#[derive(Clone)]
 pub(crate) struct Replays {
-    frames: mpsc::Sender<Recording>,
-    completed: watch::Receiver<Option<Bytes>>,
+    db: Arc<Mutex<History>>,
+    rendering: Arc<Semaphore>,
 }
 
 impl Replays {
-    pub fn new() -> Self {
-        let (frames, mut input) = mpsc::channel::<Recording>(16);
-        let (completed, available) = watch::channel(None);
-        std::thread::spawn(move || {
-            let mut active_round = None;
-            let mut writer: Option<GzEncoder<BoundedBuffer>> = None;
-            while let Some(Recording { frame, final_frame }) = input.blocking_recv() {
-                if active_round != Some(frame.round) {
-                    if let Some(previous) = active_round
-                        && writer.is_some()
-                    {
-                        eprintln!("Replay for round {previous} is missing the final frame");
+    pub fn open(path: &Path, budget: u64) -> rusqlite::Result<Self> {
+        Ok(Self {
+            db: Arc::new(Mutex::new(History::open(path, budget)?)),
+            rendering: Arc::new(Semaphore::new(1)),
+        })
+    }
+
+    pub fn writer(&self) -> io::Result<mpsc::Sender<Game>> {
+        let db = self.db.clone();
+        let (send, mut input) = mpsc::channel::<Game>(2);
+        std::thread::Builder::new()
+            .name("history".into())
+            .spawn(move || {
+                while let Some(game) = input.blocking_recv() {
+                    let result = game.pack().and_then(|bytes| {
+                        let summary = game.summary().to_string();
+                        db.lock()
+                            .unwrap()
+                            .save(&summary, &bytes)
+                            .map_err(io::Error::other)
+                    });
+                    if let Err(e) = result {
+                        eprintln!("Could not archive completed game: {e}");
                     }
-                    active_round = Some(frame.round);
-                    writer = Some(GzEncoder::new(
-                        BoundedBuffer::default(),
-                        Compression::fast(),
-                    ));
                 }
-                if let Some(output) = &mut writer
-                    && output
-                        .write_all(frame.json.as_bytes())
-                        .and_then(|_| output.write_all(b"\n"))
-                        .is_err()
-                {
-                    writer = None;
-                }
-                if final_frame
-                    && let Some(previous) = writer.take()
-                    && let Ok(buffer) = previous.finish()
-                {
-                    completed.send_replace(Some(Bytes::from(buffer.0)));
-                }
-            }
-        });
-        Self {
-            frames,
-            completed: available,
-        }
-    }
-
-    /// Recording can miss sampled frames under sustained pressure. It never waits
-    /// on the compressor or delays the simulation.
-    pub fn record(&self, frame: Arc<Packet>) {
-        // Leave the last queue slot for the final frame. A replay without its final frame
-        // is never released, even if the compressor falls behind a whole round.
-        if self.frames.capacity() > 1 {
-            let _ = self.frames.try_send(Recording {
-                frame,
-                final_frame: false,
-            });
-        }
-    }
-
-    pub fn complete(&self, frame: Arc<Packet>) {
-        let _ = self.frames.try_send(Recording {
-            frame,
-            final_frame: true,
-        });
+            })?;
+        Ok(send)
     }
 
     pub fn router(&self) -> Router {
         Router::new()
+            .route("/api/games", get(games))
+            .route("/api/totals", get(totals))
+            .route("/api/records", get(records))
+            .route("/api/games/{id}/replay", get(replay))
             .route("/watch/replay/latest", get(latest))
-            .with_state(self.completed.clone())
+            .with_state(self.clone())
+    }
+
+    async fn read<T: Send + 'static>(
+        &self,
+        query: impl FnOnce(&History) -> rusqlite::Result<T> + Send + 'static,
+    ) -> Result<T, StatusCode> {
+        let db = self.db.clone();
+        tokio::task::spawn_blocking(move || query(&db.lock().unwrap()))
+            .await
+            .map_err(internal)?
+            .map_err(internal)
+    }
+
+    async fn playback(self, id: Option<i64>) -> Result<Response, StatusCode> {
+        // Bound CPU and memory even when a busy match has millions of samples.
+        let permit = self
+            .rendering
+            .clone()
+            .try_acquire_owned()
+            .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+        let data = self
+            .read(move |db| db.load(id))
+            .await?
+            .ok_or(StatusCode::NOT_FOUND)?;
+        let body = tokio::task::spawn_blocking(move || -> io::Result<Vec<u8>> {
+            let _permit = permit;
+            let game = Game::unpack(&data)?;
+            let mut gzip = GzEncoder::new(Vec::new(), Compression::fast());
+            serde_json::to_writer(&mut gzip, &game.render()?)?;
+            gzip.finish()
+        })
+        .await
+        .map_err(internal)?
+        .map_err(internal)?;
+        Ok((
+            [
+                (header::CONTENT_TYPE, "application/json"),
+                (header::CONTENT_ENCODING, "gzip"),
+                (header::CACHE_CONTROL, "no-store"),
+            ],
+            body,
+        )
+            .into_response())
     }
 }
+fn internal(error: impl std::fmt::Display) -> StatusCode {
+    eprintln!("History error: {error}");
+    StatusCode::INTERNAL_SERVER_ERROR
+}
 
-async fn latest(State(replay): State<watch::Receiver<Option<Bytes>>>) -> impl IntoResponse {
-    let Some(bytes) = replay.borrow().clone() else {
-        return StatusCode::NOT_FOUND.into_response();
-    };
-    (
-        [
-            (header::CONTENT_TYPE, "application/x-ndjson"),
-            (header::CONTENT_ENCODING, "gzip"),
-            (header::CACHE_CONTROL, "no-store"),
-        ],
-        bytes,
-    )
-        .into_response()
+#[derive(Deserialize)]
+struct Page {
+    before: Option<i64>,
+}
+async fn games(
+    State(state): State<Replays>,
+    Query(page): Query<Page>,
+) -> Result<impl IntoResponse, StatusCode> {
+    state.read(move |db| db.list(page.before)).await.map(Json)
+}
+async fn totals(State(state): State<Replays>) -> Result<impl IntoResponse, StatusCode> {
+    state.read(History::totals).await.map(Json)
+}
+async fn records(State(state): State<Replays>) -> Result<impl IntoResponse, StatusCode> {
+    state.read(History::records).await.map(Json)
+}
+async fn replay(State(state): State<Replays>, Id(id): Id<i64>) -> Result<Response, StatusCode> {
+    state.playback(Some(id)).await
+}
+async fn latest(State(state): State<Replays>) -> Result<Response, StatusCode> {
+    state.playback(None).await
 }

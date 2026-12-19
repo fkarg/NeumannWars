@@ -3,7 +3,7 @@ use serde::Serialize;
 pub(crate) const SUBSTEPS_PER_TICK: usize = 25;
 const DT: f64 = 1.0 / SUBSTEPS_PER_TICK as f64;
 
-#[derive(Clone, Copy, Serialize)]
+#[derive(Clone, Copy, Serialize, serde::Deserialize)]
 pub struct Well {
     pub position: [f64; 2],
     pub radius: f64,
@@ -22,6 +22,15 @@ pub(crate) struct Motion {
 }
 
 impl Motion {
+    pub fn launch(origin: [f64; 2], angle: f64, speed: f64, wells: &[Well]) -> Self {
+        let heading = angle / 180.0 * std::f64::consts::PI;
+        Self::new(
+            origin,
+            [heading.cos() * speed, -heading.sin() * speed],
+            wells,
+        )
+    }
+
     pub fn new(position: [f64; 2], velocity: [f64; 2], wells: &[Well]) -> Self {
         Self {
             position,

@@ -172,8 +172,10 @@ pub async fn run(
     let mut links = BTreeMap::<u32, Link>::new();
     let mut network_tick = 0;
     let mut ticks = TickSchedule::new(Instant::now());
+    let history = spectators.history_writer()?;
     let publisher = spectators.publisher()?;
-    publisher.capture(&arena, false);
+    arena.start_recording();
+    publisher.capture(&arena);
 
     loop {
         tokio::select! {
@@ -182,12 +184,21 @@ pub async fn run(
                     network_tick += 1;
                     let playing = arena.clock.phase() == Phase::Playing;
                     read_commands(&mut arena, &mut links, network_tick, playing);
-                    let updates = arena.step_with_round_end(|arena| publisher.capture(arena, true));
+                    let mut completed = None;
+                    let updates = arena.step_with_round_end(|arena| {
+                        completed = arena.recording.take().and_then(|r| r.finish(arena.tick));
+                    });
+                    if let Some(game) = completed && history.try_send(game).is_err() {
+                        eprintln!("History worker unavailable or full, lost completed game");
+                    }
+                    if arena.tick == 0 {
+                        arena.start_recording();
+                    }
                     for update in updates {
                         broadcast_update(&arena, &mut links, update);
                     }
                     if arena.tick.is_multiple_of(6) {
-                        publisher.capture(&arena, false);
+                        publisher.capture(&arena);
                     }
                 }
             }

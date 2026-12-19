@@ -1,6 +1,7 @@
 use rand::{Rng, SeedableRng, rngs::StdRng};
 use std::{collections::BTreeMap, num::NonZeroU16};
 
+use crate::recording::{Outcome, Recorder};
 use serde::Serialize;
 
 use crate::{
@@ -14,10 +15,11 @@ pub use crate::trajectory::Well;
 pub const SIZE: [f32; 2] = [layout::SIZE[0] as f32, layout::SIZE[1] as f32];
 pub const CAPACITY: u32 = 12;
 const DEFAULT_LAUNCH_SPEED: f64 = 10.0;
+pub(crate) const DEBRIS_SPEED: f64 = 3.0;
 const START_ENERGY: f64 = 20.0;
 const ENERGY_REFILL_PER_TICK: f64 = 2.0 / TICKS_PER_SECOND as f64;
 const ENERGY_CAP: f64 = 200.01;
-const SHOT_SLOTS: usize = 16;
+pub(crate) const SHOT_SLOTS: usize = 16;
 const MAX_PATH: usize = 2_000;
 const FLIGHT_MARGIN: f64 = 500.0;
 const PROBE_RADIUS: f64 = 4.0;
@@ -36,7 +38,7 @@ pub struct Player {
     #[serde(skip)]
     pending_aim: Option<f64>,
     #[serde(skip)]
-    current_slot: usize,
+    pub(crate) current_slot: usize,
 }
 
 #[derive(Clone, Serialize)]
@@ -86,6 +88,7 @@ pub(crate) struct Hit {
 }
 
 pub struct Arena {
+    pub(crate) recording: Option<Recorder>,
     rng: StdRng,
     pub(crate) hits: Option<Vec<Hit>>,
     pub clock: RoundClock,
@@ -113,11 +116,18 @@ impl Arena {
             layout: Layout::new(&mut rng),
             rng,
             hits: None,
+            recording: None,
             players: BTreeMap::new(),
             slots: (0..CAPACITY)
                 .map(|_| std::array::from_fn(|_| Slot::default()))
                 .collect(),
         }
+    }
+
+    pub(crate) fn start_recording(&mut self) {
+        let mut recording = Recorder::new(self.clock.round(), self.wells());
+        recording.sample(self.tick, &self.players);
+        self.recording = Some(recording);
     }
 
     pub fn players(&self) -> impl Iterator<Item = &Player> {
@@ -148,6 +158,9 @@ impl Arena {
     }
 
     pub fn remove_player(&mut self, id: u32) {
+        if let Some(r) = &mut self.recording {
+            r.clear(id, self.tick + 1, true);
+        }
         self.players.remove(&id);
         for slot in &mut self.slots[id as usize] {
             slot.active = None;
@@ -156,6 +169,9 @@ impl Arena {
     }
 
     pub fn clear_traces(&mut self, id: u32) {
+        if let Some(r) = &mut self.recording {
+            r.clear(id, self.tick + 1, false);
+        }
         for slot in &mut self.slots[id as usize] {
             slot.completed = None;
         }
@@ -195,7 +211,7 @@ impl Arena {
     ) {
         let player = self.players.get_mut(&id).unwrap();
         let (origin, speed) = if let Some(origin) = debris_origin {
-            (origin, 3.0)
+            (origin, DEBRIS_SPEED)
         } else {
             if !(0.0..=50.0).contains(&player.speed) || player.energy < player.speed {
                 return;
@@ -206,9 +222,17 @@ impl Arena {
         };
         player.current_slot = (player.current_slot + 1) % SHOT_SLOTS;
         let slot = &mut self.slots[id as usize][player.current_slot];
-        let heading = angle / 180.0 * std::f64::consts::PI;
-        let velocity = [heading.cos() * speed, -heading.sin() * speed];
-        let mut motion = Motion::new(origin, velocity, &self.layout.wells);
+        if let Some(r) = &mut self.recording {
+            r.launch(
+                self.tick + 1,
+                player,
+                origin,
+                angle,
+                debris_origin.is_some(),
+                slot.acceleration,
+            );
+        }
+        let mut motion = Motion::launch(origin, angle, speed, &self.layout.wells);
         if debris_origin.is_some() {
             // Debris reuses the slot's last acceleration. New slots start at zero.
             motion.acceleration = slot.acceleration;
@@ -237,7 +261,13 @@ impl Arena {
         self.step_with_round_end(|_| {})
     }
 
-    pub(crate) fn step_with_round_end(&mut self, final_state: impl FnOnce(&Self)) -> Vec<Update> {
+    pub(crate) fn step_with_round_end(
+        &mut self,
+        final_state: impl FnOnce(&mut Self),
+    ) -> Vec<Update> {
+        if let Some(r) = &mut self.recording {
+            r.begin_tick(&self.players);
+        }
         let mut updates = Vec::new();
         let pending: Vec<_> = self
             .players
@@ -270,6 +300,9 @@ impl Arena {
         }
 
         self.tick += 1;
+        if let Some(r) = &mut self.recording {
+            r.sample(self.tick, &self.players);
+        }
         if self.clock.phase() == Phase::Playing && self.clock.ticks_remaining() == 1 {
             final_state(self);
         }
@@ -300,7 +333,11 @@ impl Arena {
                     let Some(shot) = slot.active.as_mut() else {
                         break;
                     };
+                    let prev = shot.motion.position();
                     let point = shot.motion.advance(&self.layout.wells);
+                    if let Some(r) = &mut self.recording {
+                        r.advance(self.tick + 1, owner, index, prev, point);
+                    }
                     slot.acceleration = shot.motion.acceleration;
                     let victim = self
                         .players
@@ -326,6 +363,27 @@ impl Arena {
                     {
                         continue;
                     }
+                    if let Some(r) = &mut self.recording {
+                        let outcome = if let Some(id) = victim {
+                            Outcome::Hit(id)
+                        } else if self
+                            .layout
+                            .wells
+                            .iter()
+                            .any(|w| distance(point, w.position) <= w.radius)
+                        {
+                            Outcome::Planet
+                        } else {
+                            Outcome::Escape
+                        };
+                        r.terminate(
+                            self.tick + 1,
+                            owner,
+                            index,
+                            outcome,
+                            self.players[&shot.trace.owner].deaths != shot.deaths_at_launch,
+                        );
+                    }
                     let mut shot = slot.active.take().unwrap();
                     let id = shot.trace.owner;
                     shot.trace.points.push(point.map(|x| x as f32));
@@ -337,7 +395,7 @@ impl Arena {
             }
         }
         // Even flights created in slots already visited get a sample this tick.
-        for slot in self.slots.iter_mut().flatten() {
+        for (i, slot) in self.slots.iter_mut().flatten().enumerate() {
             let Some(shot) = slot.active.as_mut() else {
                 continue;
             };
@@ -347,6 +405,15 @@ impl Arena {
                 shot.trace.points.push(point);
                 let shot = slot.active.take().unwrap();
                 let deaths = self.players[&shot.trace.owner].deaths;
+                if let Some(r) = &mut self.recording {
+                    r.terminate(
+                        self.tick + 1,
+                        i / SHOT_SLOTS,
+                        i % SHOT_SLOTS,
+                        Outcome::Limit,
+                        deaths != shot.deaths_at_launch,
+                    );
+                }
                 slot.finish(shot, deaths, updates);
             }
         }
@@ -366,8 +433,11 @@ impl Arena {
                 points,
             });
         }
+        let reward = self.players[&id].energy / 2.0;
+        if let Some(r) = &mut self.recording {
+            r.hit(self.tick + 1, owner, id, points, reward);
+        }
         if owner != id {
-            let reward = self.players[&id].energy / 2.0;
             let shooter = self.players.get_mut(&owner).unwrap();
             shooter.score += points;
             shooter.energy += reward;
@@ -688,5 +758,115 @@ mod tests {
         assert_eq!(arena.clock.round(), 2);
         assert_eq!(arena.tick, 0);
         assert_eq!(arena.players().next().unwrap().score, 0);
+    }
+}
+
+#[cfg(test)]
+mod recording_tests {
+    use super::*;
+    #[test]
+    fn debris_replacing_a_moved_shot_omits_the_unsampled_final_position() {
+        let mut a = Arena::tournament(NonZeroU16::MIN, 123);
+        a.add_player(0);
+        a.add_player(1);
+        a.player(0).unwrap().position = [-180., 100.];
+        a.player(0).unwrap().speed = 0.1;
+        a.player(1).unwrap().position = [-200., 100.];
+        a.player(1).unwrap().speed = 20.;
+        a.start_recording();
+        for _ in 0..6 {
+            a.queue_aim(0, 0.);
+            a.step();
+        }
+        let first = a.slots[0][1].active.as_ref().unwrap().trace.points.clone();
+        a.queue_aim(0, 0.);
+        a.queue_aim(1, 0.);
+        a.step();
+        let game = a.recording.take().unwrap().finish(a.tick).unwrap();
+        assert_eq!(game.summary()["players"][0]["overwritten"], 1);
+        let replay = game.render().unwrap();
+        assert_eq!(replay.flights[0].points, first);
+        let json = serde_json::to_value(replay).unwrap();
+        assert_eq!(json["flights"][0]["speed"], 0.1);
+        assert!(json["flights"][0]["distance"].as_f64().unwrap() > 0.);
+    }
+
+    #[test]
+    fn disconnect_and_slot_reuse_keep_separate_statistics() {
+        let mut a = Arena::tournament(NonZeroU16::MIN, 123);
+        a.start_recording();
+        a.add_player(0);
+        a.player(0).unwrap().name = "First".into();
+        a.player(0).unwrap().speed = 0.;
+        a.queue_aim(0, 0.);
+        a.step();
+        a.player(0).unwrap().name = "Renamed".into();
+        a.step();
+        a.remove_player(0);
+        a.add_player(0);
+        a.step();
+        let game = a.recording.take().unwrap().finish(a.tick).unwrap();
+        let stats = game.summary();
+        assert_eq!(stats["players"][0]["name"], "First");
+        assert_eq!(stats["players"][0]["disconnected"], 1);
+        assert_eq!(stats["players"][1]["shots"], 0);
+        let mut json = serde_json::to_value(game).unwrap();
+        json["flights"][0]["speed"] = 5.into();
+        let changed: crate::recording::Game = serde_json::from_value(json).unwrap();
+        assert!(changed.render().is_err());
+    }
+
+    #[test]
+    fn archived_flights_match_live_samples_across_debris_and_slot_reuse() {
+        let mut a = Arena::tournament(NonZeroU16::new(30).unwrap(), 123);
+        a.add_player(0);
+        a.add_player(1);
+        a.player(0).unwrap().position = [-200., 100.];
+        a.player(1).unwrap().position = [-180., 100.];
+        a.slots[1][1].acceleration = [2.5, -1.25];
+        a.player(0).unwrap().speed = 20.;
+        a.start_recording();
+        a.queue_aim(0, 0.);
+        a.step();
+        let first = a.slots[1][1].active.as_ref().unwrap().trace.points.clone();
+        for t in 0..19 {
+            a.player(1).unwrap().speed = 0.1;
+            a.queue_aim(1, 13.3 + t as f64);
+            a.step();
+        }
+        let game = a.recording.take().unwrap().finish(a.tick).unwrap();
+        let data = game.pack().unwrap();
+        let decoded = crate::recording::Game::unpack(&data).unwrap();
+        let replay = decoded.render().unwrap();
+        // A debris flight kills the original shooter on tick six.
+        assert_eq!(replay.flights.len(), 40);
+        let roster = serde_json::to_value(&replay).unwrap();
+        assert_eq!(roster["roster"][0]["tick"], 0);
+        assert_eq!(
+            roster["roster"][0]["players"][1]["position"],
+            serde_json::json!([-180.0, 100.0])
+        );
+        assert_eq!(&replay.flights[1].points[..first.len()], first);
+        for (id, slots) in a.slots.iter().enumerate().take(2) {
+            for (slot, s) in slots.iter().enumerate() {
+                let Some(trace) = s.active.as_ref().map(|s| &s.trace).or(s.completed.as_ref())
+                else {
+                    continue;
+                };
+                let archived = replay
+                    .flights
+                    .iter()
+                    .rev()
+                    .find(|f| f.owner == id as u32 && f.slot == slot)
+                    .unwrap();
+                assert_eq!(archived.points, trace.points);
+            }
+        }
+        let summary = game.summary();
+        assert_eq!(summary["players"][0]["hits"], 1);
+        assert_eq!(summary["players"][1]["shots"], 19);
+        assert_eq!(summary["players"][1]["debris_kills"], 1);
+        assert_eq!(summary["players"][1]["hits"], 0);
+        assert_eq!(summary["players"][1]["deaths"], 1);
     }
 }

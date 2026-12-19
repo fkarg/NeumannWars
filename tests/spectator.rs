@@ -84,70 +84,89 @@ async fn disabling_full_live_keeps_the_bot_view_available() {
     assert_eq!(get(&router, "/watch/bot").await.status(), StatusCode::OK);
 }
 
+async fn replay(router: &Router, path: &str) -> serde_json::Value {
+    let response = get(router, path).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let bytes = response.into_body().collect().await.unwrap().to_bytes();
+    serde_json::from_reader(flate2::read::GzDecoder::new(bytes.as_ref())).unwrap()
+}
+
+// Sampled frames of empty rounds used to displace the last playable replay.
+// Wait for the actual round transitions before checking the persisted archive.
 #[tokio::test]
-async fn the_full_replay_becomes_public_only_after_the_round() {
-    use std::{io::Read, time::Duration};
+async fn idle_and_empty_rounds_preserve_the_last_playable_game_across_restarts() {
+    use std::{num::NonZeroU16, time::Duration};
+    use tokio::{
+        io::AsyncWriteExt,
+        net::{TcpListener, TcpStream},
+    };
 
-    let spectators = Spectators::new(false);
+    let path = std::env::temp_dir().join(format!("neumannwars-{}.sqlite3", rand::random::<u64>()));
+    let open = || Spectators::with_history(false, &path, 1_000_000).unwrap();
+    let spectators = open();
     let router = spectators.router();
-    publish(&spectators, 17);
-    publish(&spectators, 18);
-    assert_eq!(
-        get(&router, "/watch/replay/latest").await.status(),
-        StatusCode::NOT_FOUND
-    );
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let task = tokio::spawn(neumannwars::server::run(
+        listener,
+        spectators,
+        NonZeroU16::MIN,
+        0,
+    ));
 
-    spectators
-        .complete_round(Frame {
-            round: 3,
-            tick: 19,
-            scene: json!({"scores":[[1,2]]}),
-        })
-        .unwrap();
-    // Live end-card samples don't change a completed replay.
-    publish(&spectators, 20);
-    spectators
-        .publish(
-            Frame {
-                round: 4,
-                tick: 0,
-                scene: json!({"hidden":"next round"}),
-            },
-            Frame {
-                round: 4,
-                tick: 0,
-                scene: json!({}),
-            },
-        )
-        .unwrap();
-
-    let response = tokio::time::timeout(Duration::from_secs(2), async {
-        loop {
-            let response = get(&router, "/watch/replay/latest").await;
-            if response.status() == StatusCode::OK {
-                break response;
+    tokio::time::timeout(Duration::from_secs(6), async {
+        let mut bot = TcpStream::connect(address).await.unwrap();
+        bot.write_all(b"b 9\nn Solo\nv 0\n0\n").await.unwrap();
+        let mut feed = get(&router, "/watch/bot").await;
+        // Round two has an idle bot. Round three is entirely empty.
+        for round in [2, 4] {
+            loop {
+                let packet = frame(&mut feed).await;
+                let data = packet.split_once("data: ").unwrap().1;
+                let sample: serde_json::Value = serde_json::from_str(data).unwrap();
+                if sample["round"] == round && sample["tick"] != 0 {
+                    let players = sample["scene"]["players"].as_array().unwrap();
+                    if round == 2 {
+                        assert_eq!(players.len(), 1);
+                        bot.write_all(b"q\n").await.unwrap();
+                    } else {
+                        assert!(players.is_empty());
+                    }
+                    break;
+                }
             }
-            tokio::time::sleep(Duration::from_millis(5)).await;
         }
     })
     .await
     .unwrap();
-    assert_eq!(response.headers()["content-encoding"], "gzip");
+
+    let latest = replay(&router, "/watch/replay/latest").await;
+    assert_eq!(latest["round"], 1);
+    task.abort();
+    assert!(task.await.unwrap_err().is_cancelled());
+    drop(router);
+
+    let reopened = open().router();
+    let response = get(&reopened, "/api/games").await;
+    assert_eq!(response.status(), StatusCode::OK);
     let bytes = response.into_body().collect().await.unwrap().to_bytes();
-    let mut ndjson = String::new();
-    flate2::read::GzDecoder::new(bytes.as_ref())
-        .read_to_string(&mut ndjson)
-        .unwrap();
-    let frames: Vec<serde_json::Value> = ndjson
-        .lines()
-        .map(|line| serde_json::from_str(line).unwrap())
-        .collect();
+    let games: Vec<serde_json::Value> = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(games.len(), 1);
+    let game = &games[0];
+    assert_eq!(game["available"], true);
+    assert_eq!(game["summary"]["round"], 1);
+    assert_eq!(game["summary"]["ticks"], 60);
+    let player = &game["summary"]["players"][0];
+    assert_eq!(player["name"], "Solo");
+    assert_eq!(player["shots"], 1);
+    assert_eq!(player["points"], 0);
+    assert_eq!(player["energy_spent"], 0.0);
+    let id = game["id"].as_i64().unwrap();
     assert_eq!(
-        frames,
-        [
-            json!({"round":3,"tick":17,"scene":{"planets":[{"x":53,"y":21,"radius":8}]}}),
-            json!({"round":3,"tick":18,"scene":{"planets":[{"x":53,"y":21,"radius":8}]}}),
-            json!({"round":3,"tick":19,"scene":{"scores":[[1,2]]}}),
-        ]
+        replay(&reopened, &format!("/api/games/{id}/replay")).await,
+        latest
     );
+    assert_eq!(replay(&reopened, "/watch/replay/latest").await, latest);
+    drop(reopened);
+    std::fs::remove_file(path).unwrap();
 }

@@ -29,8 +29,7 @@ pub struct Frame<T> {
 }
 
 #[derive(Clone)]
-pub(crate) struct Packet {
-    pub round: u64,
+struct Packet {
     id: String,
     pub json: String,
 }
@@ -38,7 +37,6 @@ pub(crate) struct Packet {
 impl Packet {
     fn encode(frame: Frame<impl Serialize>) -> serde_json::Result<Arc<Self>> {
         Ok(Arc::new(Self {
-            round: frame.round,
             id: format!("{}:{}", frame.round, frame.tick),
             json: serde_json::to_string(&frame)?,
         }))
@@ -56,11 +54,24 @@ pub struct Spectators {
 
 impl Spectators {
     pub fn new(allow_full_live: bool) -> Self {
-        Self {
+        Self::with_history(
+            allow_full_live,
+            std::path::Path::new(":memory:"),
+            1_500_000_000,
+        )
+        .expect("open in-memory history")
+    }
+
+    pub fn with_history(
+        allow_full_live: bool,
+        path: &std::path::Path,
+        budget: u64,
+    ) -> rusqlite::Result<Self> {
+        Ok(Self {
             full: allow_full_live.then(|| watch::channel(None).0),
             bot: watch::channel(None).0,
-            replays: Replays::new(),
-        }
+            replays: Replays::open(path, budget)?,
+        })
     }
 
     /// Retain the latest frame even with zero viewers. Slow viewers can skip frames.
@@ -70,19 +81,15 @@ impl Spectators {
         bot: Frame<impl Serialize>,
     ) -> serde_json::Result<()> {
         let bot = Packet::encode(bot)?;
-        let full = Packet::encode(full)?;
-        self.replays.record(Arc::clone(&full));
         if let Some(feed) = &self.full {
-            feed.send_replace(Some(full));
+            feed.send_replace(Some(Packet::encode(full)?));
         }
         self.bot.send_replace(Some(bot));
         Ok(())
     }
 
-    /// Archive the final state after the round's last playing tick.
-    pub fn complete_round(&self, frame: Frame<impl Serialize>) -> serde_json::Result<()> {
-        self.replays.complete(Packet::encode(frame)?);
-        Ok(())
+    pub(crate) fn history_writer(&self) -> io::Result<mpsc::Sender<crate::recording::Game>> {
+        self.replays.writer()
     }
 
     pub(crate) fn publisher(self) -> io::Result<Publisher> {
@@ -163,7 +170,6 @@ struct FullScene {
 struct Snapshot {
     round: u64,
     tick: u64,
-    final_frame: bool,
     players: Vec<PublicPlayer>,
     traces: Vec<Trace>,
     full: FullScene,
@@ -174,7 +180,6 @@ impl Snapshot {
         let Self {
             round,
             tick,
-            final_frame,
             players,
             traces,
             full,
@@ -193,18 +198,14 @@ impl Snapshot {
                 ..scene
             },
         };
-        if *final_frame {
-            spectators.complete_round(full)
-        } else {
-            spectators.publish(
-                full,
-                Frame {
-                    round: *round,
-                    tick: *tick,
-                    scene,
-                },
-            )
-        }
+        spectators.publish(
+            full,
+            Frame {
+                round: *round,
+                tick: *tick,
+                scene,
+            },
+        )
     }
 }
 
@@ -213,16 +214,13 @@ pub(crate) struct Publisher {
 }
 
 impl Publisher {
-    pub fn capture(&self, arena: &Arena, final_frame: bool) {
-        // This is a single-producer queue. Ordinary frames leave room for the
-        // final frame, and the arena never waits for the encoder.
-        if !final_frame && self.frames.capacity() <= 1 {
+    pub fn capture(&self, arena: &Arena) {
+        if self.frames.capacity() == 0 {
             return;
         }
         let _ = self.frames.try_send(Snapshot {
             round: arena.clock.round(),
             tick: arena.tick,
-            final_frame,
             players: arena
                 .players()
                 .map(|player| PublicPlayer {
@@ -239,12 +237,8 @@ impl Publisher {
                     .players()
                     .map(|player| (player.id, player.score))
                     .collect(),
-                end_card: final_frame || arena.clock.phase() == Phase::EndCard,
-                ticks_remaining: if final_frame {
-                    0
-                } else {
-                    arena.clock.ticks_remaining()
-                },
+                end_card: arena.clock.phase() == Phase::EndCard,
+                ticks_remaining: arena.clock.ticks_remaining(),
             },
         });
     }
@@ -256,23 +250,16 @@ mod tests {
     use std::num::NonZeroU16;
 
     #[test]
-    fn queued_samples_leave_room_for_the_last_frame() {
-        let (frames, mut pending) = mpsc::channel(2);
+    fn slow_live_viewer_does_not_block_the_simulation() {
+        let (frames, mut pending) = mpsc::channel(1);
         let publisher = Publisher { frames };
         let mut arena = Arena::new(NonZeroU16::MIN, 0);
-        publisher.capture(&arena, false);
+        publisher.capture(&arena);
         arena.step();
-        publisher.capture(&arena, false);
-        for _ in 1..60 {
-            arena.step_with_round_end(|arena| publisher.capture(arena, true));
-        }
-        assert_eq!(arena.clock.round(), 2);
-        publisher.capture(&arena, false);
-
-        let first = pending.try_recv().unwrap();
-        assert_eq!((first.round, first.tick, first.final_frame), (1, 0, false));
-        let last = pending.try_recv().unwrap();
-        assert_eq!((last.round, last.tick, last.final_frame), (1, 60, true));
+        publisher.capture(&arena);
+        assert_eq!(pending.try_recv().unwrap().tick, 0);
+        publisher.capture(&arena);
+        assert_eq!(pending.try_recv().unwrap().tick, 1);
     }
 
     #[tokio::test]
@@ -287,7 +274,7 @@ mod tests {
         arena.player(0).unwrap().speed = 0.0;
         arena.queue_aim(0, 0.0);
         arena.step();
-        publisher.capture(&arena, false);
+        publisher.capture(&arena);
 
         tokio::time::timeout(std::time::Duration::from_secs(2), async {
             bot_feed.changed().await.unwrap();

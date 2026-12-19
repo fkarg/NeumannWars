@@ -327,53 +327,82 @@ async fn v9_can_launch_a_probe_from_rest_without_spending_energy() {
     task.abort();
 }
 
+// Replays must be generated from play, even when the end card is skipped
+// and the next round has already replaced the arena's live state.
 #[tokio::test]
-async fn a_round_without_an_end_card_replays_its_last_playing_tick() {
+async fn a_scoreless_solo_shot_becomes_public_only_after_the_last_playing_tick() {
     use axum::{
         body::Body,
         http::{Request, StatusCode},
     };
     use http_body_util::BodyExt;
-    use std::io::Read;
     use tower::ServiceExt;
 
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
     let spectators = Spectators::new(false);
     let watch = spectators.router();
     let task = tokio::spawn(server::run(listener, spectators, NonZeroU16::MIN, 0));
+    let latest = || {
+        watch.clone().oneshot(
+            Request::get("/watch/replay/latest")
+                .body(Body::empty())
+                .unwrap(),
+        )
+    };
 
-    let replay = timeout(Duration::from_secs(3), async {
-        loop {
-            let response = watch
-                .clone()
-                .oneshot(
-                    Request::get("/watch/replay/latest")
-                        .body(Body::empty())
-                        .unwrap(),
-                )
-                .await
-                .unwrap();
+    timeout(Duration::from_secs(4), async {
+        let mut socket = TcpStream::connect(address).await.unwrap();
+        prompt(&mut socket).await.unwrap();
+        socket.write_all(b"b 9\nn Solo\nv 0\n0\n").await.unwrap();
+        assert_eq!(socket.read_u32_le().await.unwrap(), 1);
+        assert_eq!(socket.read_u32_le().await.unwrap(), 0);
+        let layout = planets(&mut socket).await.unwrap();
+        let start = positions(&mut socket, 1).await.unwrap()[0];
+        assert_eq!(socket.read_u32_le().await.unwrap(), 5);
+        assert_eq!(socket.read_u32_le().await.unwrap(), 0);
+        assert_eq!(socket.read_f64_le().await.unwrap(), 0.);
+        assert_eq!(socket.read_f64_le().await.unwrap(), 0.);
+        assert_eq!(latest().await.unwrap().status(), StatusCode::NOT_FOUND);
+
+        let response = loop {
+            let response = latest().await.unwrap();
             if response.status() == StatusCode::OK {
                 break response;
             }
             assert_eq!(response.status(), StatusCode::NOT_FOUND);
-            tokio::time::sleep(Duration::from_millis(5)).await;
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        };
+        assert_eq!(response.headers()["content-encoding"], "gzip");
+        assert_eq!(response.headers()["content-type"], "application/json");
+        let body = response.into_body().collect().await.unwrap().to_bytes();
+        let game: serde_json::Value =
+            serde_json::from_reader(flate2::read::GzDecoder::new(body.as_ref())).unwrap();
+        assert_eq!(game["round"], 1);
+        assert_eq!(game["ticks"], 60);
+        let wells = game["wells"].as_array().unwrap();
+        assert_eq!(wells.len(), layout.len());
+        for (well, [x, y, radius, _]) in wells.iter().zip(layout) {
+            assert_eq!(well["position"], serde_json::json!([x, y]));
+            assert_eq!(well["radius"], radius);
         }
+        let shot = &game["flights"][0];
+        assert_eq!(shot["owner"], 0);
+        let origin: [f32; 2] = serde_json::from_value(shot["points"][0].clone()).unwrap();
+        assert_eq!(origin, start);
+        // The trace includes the origin and one sample per played tick.
+        // Flights still active at round close have no sample after tick 60.
+        let launch = shot["start"].as_u64().unwrap();
+        let last = shot["end"].as_u64().unwrap().min(60);
+        assert!((1..=last).contains(&launch));
+        assert_eq!(
+            shot["points"].as_array().unwrap().len() as u64,
+            last - launch + 2
+        );
     })
     .await
     .unwrap();
     task.abort();
-
-    let bytes = replay.into_body().collect().await.unwrap().to_bytes();
-    let mut ndjson = String::new();
-    flate2::read::GzDecoder::new(bytes.as_ref())
-        .read_to_string(&mut ndjson)
-        .unwrap();
-    let frame: serde_json::Value = serde_json::from_str(ndjson.lines().last().unwrap()).unwrap();
-    assert_eq!(frame["round"], 1);
-    assert_eq!(frame["tick"], 60);
-    assert_eq!(frame["scene"]["full"]["end_card"], true);
-    assert_eq!(frame["scene"]["full"]["ticks_remaining"], 0);
 }
 
 #[tokio::test]
