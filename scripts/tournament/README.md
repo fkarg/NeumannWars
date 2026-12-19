@@ -53,7 +53,10 @@ step and points. Slot numbers identify entrants even if their wire names
 differ. The result also contains a `summary` with the arena's per-session
 statistics in slot order. It is null if nobody fired. Use the ordered roster
 for entrant identity, since the summary uses unverified in-game names.
-The scorer checks the hit ledger against final points and deaths.
+The scorer checks the hit ledger against final points, deaths and summary
+combat counts. `rounds.csv` includes deliberate shots and hits for the whole
+round and each quarter, energy, distance, shot outcomes and timing. Fields
+unavailable in older results and rounds without a summary are blank.
 Native rates use simulated playing minutes. The report directory
 `score-main` contains per-round rows, a hit CSV and a Markdown report with
 rates, Plackett–Luce rankings, paired point differences and a kill matrix.

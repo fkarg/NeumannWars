@@ -36,6 +36,29 @@ class TournamentResults(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "final scores"):
             native_round(meta)
 
+    def test_summary_is_scored_by_seat_even_if_wire_names_match(self):
+        players = [
+            {"id": 0, "name": "Same", "shots": 3, "points": 1, "kills": 1, "deaths": 0, "self_hits": 0},
+            {"id": 1, "name": "Same", "shots": 8, "points": 0, "kills": 0, "deaths": 1, "self_hits": 0},
+        ]
+        meta = {
+            "seed": 1, "block": 0, "slot": 0,
+            "entries": [{"name": "B"}, {"name": "A"}],
+            "result": {
+                "ticks": 60, "seconds": 1, "seed": 1,
+                "players": [{"slot": 0, "points": 1, "deaths": 0},
+                            {"slot": 1, "points": 0, "deaths": 1}],
+                "hits": [{"step": 25, "killer": 0, "victim": 1, "points": 1}],
+                "summary": {"players": players},
+            },
+        }
+        _, [row], _ = native_round(meta)
+        self.assertEqual(row["stats"]["A"]["shots"], 8)
+        self.assertEqual(row["stats"]["B"]["shots"], 3)
+        players[0]["kills"] = 2
+        with self.assertRaisesRegex(ValueError, "summary"):
+            native_round(meta)
+
     def test_legacy_referee_excludes_an_unfinished_round(self):
         with TemporaryDirectory() as folder:
             root = Path(folder)

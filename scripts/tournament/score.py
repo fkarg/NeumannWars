@@ -86,6 +86,16 @@ def native_round(meta):
         )
     if check_scores([row]):
         raise ValueError("hit log does not match final scores")
+    if result.get("summary") is not None:
+        sessions = result["summary"]["players"]
+        if [p["id"] for p in sessions] != list(range(len(names))):
+            raise ValueError("summary slots do not match entrants")
+        row["stats"] = dict(zip(names, sessions))
+        for name, stats in row["stats"].items():
+            if (stats["points"], stats["kills"], stats["deaths"], stats["self_hits"]) != (
+                row["points"][name], row["kills"][name], row["deaths"][name], row["self"][name]
+            ):
+                raise ValueError("summary does not match hit log")
     return meta, [row], kills
 
 
@@ -194,6 +204,12 @@ def main():
         args.reference = items[0]
     if args.reference not in items:
         raise SystemExit("reference not in roster")
+    stats_fields = [
+        "shots", "hits", "debris_kills", "energy_spent", "energy_earned", "energy_wasted",
+        "distance", "planet_hits", "escapes", "kill_streak", "first_kill_ticks",
+        "mean_life_ticks", "median_life_ticks", "posthumous_kills",
+    ]
+    quarter_fields = [f"q{q}_{k}" for q in range(1, 5) for k in ("shots", "hits")]
     with open(report_dir / "rounds.csv", "w", newline="") as f:
         w = csv.writer(f)
         w.writerow(
@@ -211,12 +227,16 @@ def main():
                 "self_kills",
                 "server_score",
                 "server_deaths",
+                *stats_fields,
+                *quarter_fields,
             ]
         )
         for r in rounds:
             minutes = (r["end_ms"] - r["start_ms"]) / 60000
             for n in sorted(r["present_at_start"]):
                 s = r["scores"].get(n, ("", ""))
+                stats = r.get("stats", {}).get(n, {})
+                quarters = stats.get("quarters", [{}] * 4)
                 w.writerow(
                     [
                         r["run"],
@@ -232,6 +252,8 @@ def main():
                         r["self"][n],
                         s[0],
                         s[1],
+                        *(stats.get(key) for key in stats_fields),
+                        *(q.get(key) for q in quarters for key in ("shots", "hits")),
                     ]
                 )
     with open(report_dir / "kills.csv", "w", newline="") as f:
