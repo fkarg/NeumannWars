@@ -91,8 +91,7 @@ async fn replay(router: &Router, path: &str) -> serde_json::Value {
     serde_json::from_reader(flate2::read::GzDecoder::new(bytes.as_ref())).unwrap()
 }
 
-// Sampled frames of empty rounds used to displace the last playable replay.
-// Wait for the actual round transitions before checking the persisted archive.
+// The last disconnect parks the clock even with a spectator attached.
 #[tokio::test]
 async fn idle_and_empty_rounds_preserve_the_last_playable_game_across_restarts() {
     use std::{num::NonZeroU16, time::Duration};
@@ -118,19 +117,26 @@ async fn idle_and_empty_rounds_preserve_the_last_playable_game_across_restarts()
         let mut bot = TcpStream::connect(address).await.unwrap();
         bot.write_all(b"b 9\nn Solo\nv 0\n0\n").await.unwrap();
         let mut feed = get(&router, "/watch/bot").await;
-        // Round two has an idle bot. Round three is entirely empty.
-        for round in [2, 4] {
+        for round in [2, 3] {
             loop {
                 let packet = frame(&mut feed).await;
                 let data = packet.split_once("data: ").unwrap().1;
                 let sample: serde_json::Value = serde_json::from_str(data).unwrap();
-                if sample["round"] == round && sample["tick"] != 0 {
+                if sample["round"] == round && (round == 3 || sample["tick"] != 0) {
                     let players = sample["scene"]["players"].as_array().unwrap();
                     if round == 2 {
                         assert_eq!(players.len(), 1);
                         bot.write_all(b"q\n").await.unwrap();
                     } else {
                         assert!(players.is_empty());
+                        assert_eq!(sample["tick"], 0);
+                        assert!(
+                            tokio::time::timeout(Duration::from_millis(250), frame(&mut feed))
+                                .await
+                                .is_err()
+                        );
+                        let _next = TcpStream::connect(address).await.unwrap();
+                        assert!(frame(&mut feed).await.starts_with("id: 3:6\n"));
                     }
                     break;
                 }
@@ -169,4 +175,108 @@ async fn idle_and_empty_rounds_preserve_the_last_playable_game_across_restarts()
     assert_eq!(replay(&reopened, "/watch/replay/latest").await, latest);
     drop(reopened);
     std::fs::remove_file(path).unwrap();
+}
+
+async fn metrics(router: &Router) -> String {
+    let response = get(router, "/metrics").await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let bytes = response.into_body().collect().await.unwrap().to_bytes();
+    String::from_utf8(bytes.to_vec()).unwrap()
+}
+
+#[tokio::test]
+async fn closing_admission_finishes_play_and_waits_for_sqlite() {
+    use std::{num::NonZeroU16, time::Duration};
+    use tokio::{
+        io::AsyncWriteExt,
+        net::{TcpListener, TcpStream},
+        sync::oneshot,
+    };
+
+    let spectators = Spectators::new(true);
+    let router = spectators.router();
+    assert_eq!(get(&router, "/healthz").await.status(), StatusCode::OK);
+    assert_eq!(
+        get(&router, "/readyz").await.status(),
+        StatusCode::SERVICE_UNAVAILABLE
+    );
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let (shutdown, stop) = oneshot::channel();
+    let task = tokio::spawn(neumannwars::server::run_until(
+        listener,
+        spectators,
+        NonZeroU16::MIN,
+        10,
+        async { stop.await.unwrap() },
+    ));
+
+    tokio::time::timeout(Duration::from_secs(4), async {
+        let mut feed = get(&router, "/watch/full").await;
+        assert!(frame(&mut feed).await.starts_with("id: 1:0\n"));
+        assert_eq!(get(&router, "/readyz").await.status(), StatusCode::OK);
+        assert!(metrics(&router).await.contains("neumannwars_busy 0\n"));
+        let mut socket = TcpStream::connect(address).await.unwrap();
+        socket.write_all(b"b 9\nv 0\n0\n").await.unwrap();
+        frame(&mut feed).await;
+        let active = metrics(&router).await;
+        assert!(active.contains("neumannwars_connected_players 1\n"));
+        assert!(active.contains("neumannwars_active_matches 1\n"));
+        assert!(active.contains("neumannwars_busy 1\n"));
+        shutdown.send(()).unwrap();
+        while get(&router, "/readyz").await.status() == StatusCode::OK {
+            tokio::task::yield_now().await;
+        }
+        assert!(TcpStream::connect(address).await.is_err());
+        assert!(!task.is_finished());
+        task.await.unwrap().unwrap();
+        let idle = metrics(&router).await;
+        assert!(idle.contains("neumannwars_busy 0\n"));
+        assert!(idle.contains("neumannwars_pending_replays 0\n"));
+        assert!(idle.contains("neumannwars_replay_failures_total 0\n"));
+        assert_eq!(replay(&router, "/watch/replay/latest").await["ticks"], 60);
+    })
+    .await
+    .unwrap()
+}
+
+#[tokio::test]
+async fn last_departure_saves_partial_game_before_idle_shutdown() {
+    use std::{num::NonZeroU16, time::Duration};
+    use tokio::{
+        io::AsyncWriteExt,
+        net::{TcpListener, TcpStream},
+        sync::oneshot,
+    };
+    let spectators = Spectators::new(true);
+    let router = spectators.router();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let (shutdown, stop) = oneshot::channel();
+    let task = tokio::spawn(neumannwars::server::run_until(
+        listener,
+        spectators,
+        NonZeroU16::new(300).unwrap(),
+        10,
+        async { stop.await.unwrap() },
+    ));
+    tokio::time::timeout(Duration::from_secs(3), async {
+        let mut feed = get(&router, "/watch/bot").await;
+        frame(&mut feed).await;
+        let mut socket = TcpStream::connect(address).await.unwrap();
+        socket.write_all(b"b 9\nv 0\n0\n").await.unwrap();
+        frame(&mut feed).await;
+        socket.write_all(b"q\n").await.unwrap();
+        while !frame(&mut feed).await.starts_with("id: 2:0\n") {}
+        let state = metrics(&router).await;
+        assert!(state.contains("neumannwars_connected_players 0\n"));
+        assert!(state.contains("neumannwars_active_matches 0\n"));
+        shutdown.send(()).unwrap();
+        task.await.unwrap().unwrap();
+        let game = replay(&router, "/watch/replay/latest").await;
+        assert!(game["ticks"].as_u64().unwrap() < 18000);
+        assert_eq!(game["flights"][0]["outcome"], "Left");
+    })
+    .await
+    .unwrap()
 }

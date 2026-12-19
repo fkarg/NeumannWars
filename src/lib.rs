@@ -1,3 +1,4 @@
+mod activity;
 pub mod arena;
 
 pub mod bot_protocol;

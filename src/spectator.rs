@@ -50,6 +50,7 @@ pub struct Spectators {
     full: Option<Feed>,
     bot: Feed,
     replays: Replays,
+    pub(crate) activity: crate::activity::SharedActivity,
 }
 
 impl Spectators {
@@ -70,6 +71,7 @@ impl Spectators {
         Ok(Self {
             full: allow_full_live.then(|| watch::channel(None).0),
             bot: watch::channel(None).0,
+            activity: Default::default(),
             replays: Replays::open(path, budget)?,
         })
     }
@@ -88,8 +90,8 @@ impl Spectators {
         Ok(())
     }
 
-    pub(crate) fn history_writer(&self) -> io::Result<mpsc::Sender<crate::recording::Game>> {
-        self.replays.writer()
+    pub(crate) fn history_writer(&self) -> io::Result<crate::replay::Writer> {
+        self.replays.writer(self.activity.clone())
     }
 
     pub(crate) fn publisher(self) -> io::Result<Publisher> {
@@ -113,7 +115,8 @@ impl Spectators {
         let router = Router::new()
             .route("/watch/bot", get(stream))
             .with_state(self.bot.clone())
-            .merge(self.replays.router());
+            .merge(self.replays.router())
+            .merge(crate::activity::router(self.activity.clone()));
         if let Some(feed) = &self.full {
             router.merge(
                 Router::new()

@@ -56,7 +56,7 @@ Each probe rotates through 16 shot slots. Reusing an occupied slot replaces the 
 
 Shots can travel up to 500 units beyond the visible board. Traces hold up to 2,000 points. Shots use 25 integration steps per tick and record one point at the end of each tick or at the first integration sample inside a target.
 
-The simulation owns the 60 Hz round clock. Separate workers encode live snapshots and archive completed games. A short stall can trigger up to five ticks of catch-up. A longer backlog is discarded.
+The first TCP player starts the 60 Hz clock. When the last player leaves, the server saves any played portion of the round, prepares a fresh map and suspends the simulation at tick zero. An open spectator stream alone keeps the latest frame and does not advance play. Separate workers encode live snapshots and archive completed games. A short stall can trigger up to five ticks of catch-up. A longer backlog is discarded.
 
 ## Run a tournament
 
@@ -89,6 +89,24 @@ docker run -d --name neumannwars --restart unless-stopped --read-only \
 Bots connect directly to TCP port 3490 on the host. For public browser viewing, route an HTTPS hostname at its root to HTTP on `127.0.0.1:8080`. Keep response buffering off for the server-sent event streams under `/watch/`. The bot port and browser hostname serve separate protocols.
 
 Append server flags after the image name. For example, append `--bot-view-only --end-card-seconds 20` to restrict the live view and use a longer end card. The named volume persists history across container replacements.
+
+### Kubernetes deployment and scale-to-zero
+
+**Before publishing the SQLite image**, mount a persistent volume at `/data` for the production pod and a disposable `emptyDir` there for the image preflight pod. Both mounts must be writable by UID/GID 65532 with the root filesystem read-only. Keep one writer per database.
+
+Use `/healthz` for HTTP liveness and `/readyz` for admission readiness. On SIGTERM or SIGINT the server returns 503 for readiness, closes the bot listener, finishes the current playing phase and waits for queued history writes. Allow the configured play duration plus write time for termination. A forced kill can still lose an unfinished game.
+
+`GET /metrics` exposes Prometheus text on the viewer port. Restrict its public ingress if required.
+
+| Metric | Meaning |
+| --- | --- |
+| `neumannwars_connected_players` | Open player slots, including TCP clients negotiating bot mode |
+| `neumannwars_active_matches` | 1 during play with connected players, 0 during idle or the end card |
+| `neumannwars_pending_replays` | Queued and in-progress archive writes |
+| `neumannwars_replay_failures_total` | Dropped or failed archive writes since startup |
+| `neumannwars_busy` | 1 while any player is connected or a replay write is outstanding |
+
+Keep a replica available while bots connect directly. Use `neumannwars_busy` as a scale-down guard alongside an independent wake signal from an always-on TCP gateway or lobby. At zero replicas the application cannot publish metrics or accept a connection. HTTP interception alone cannot wake the bot listener.
 
 ## Verify
 

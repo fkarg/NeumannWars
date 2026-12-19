@@ -52,9 +52,13 @@ impl RoundClock {
             self.phase = Phase::EndCard;
             self.ticks_remaining = self.end_card_ticks;
         } else {
-            self.round += 1;
-            self.phase = Phase::Playing;
-            self.ticks_remaining = self.play_ticks;
+            self.next_round();
         }
+    }
+
+    pub(crate) fn next_round(&mut self) {
+        self.round += 1;
+        self.phase = Phase::Playing;
+        self.ticks_remaining = self.play_ticks;
     }
 }

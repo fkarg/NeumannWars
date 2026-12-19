@@ -130,6 +130,13 @@ impl Arena {
         self.recording = Some(recording);
     }
 
+    pub(crate) fn reset_empty_round(&mut self) {
+        debug_assert!(self.players.is_empty());
+        self.tick = 0;
+        self.clock.next_round();
+        self.layout = Layout::new(&mut self.rng);
+    }
+
     pub fn players(&self) -> impl Iterator<Item = &Player> {
         self.players.values()
     }

@@ -1,5 +1,5 @@
 //! Compression and SQLite writes run once per played round, off the arena thread.
-use crate::{history::History, recording::Game};
+use crate::{activity::SharedActivity, history::History, recording::Game};
 use axum::{
     Json, Router,
     extract::{Path as Id, Query, State},
@@ -14,7 +14,34 @@ use std::{
     path::Path,
     sync::{Arc, Mutex},
 };
-use tokio::sync::{Semaphore, mpsc};
+use tokio::sync::{Semaphore, mpsc, oneshot};
+
+pub(crate) struct Writer {
+    send: mpsc::Sender<Game>,
+    finished: oneshot::Receiver<()>,
+    activity: SharedActivity,
+}
+
+impl Writer {
+    pub fn enqueue(&self, game: Game) {
+        let mut a = self.activity.lock().unwrap();
+        if self.send.try_send(game).is_ok() {
+            a.pending += 1;
+        } else {
+            a.failed += 1;
+            eprintln!("History worker unavailable or full, lost completed game");
+        }
+    }
+
+    pub async fn drain(self) -> io::Result<()> {
+        drop(self.send);
+        self.finished.await.map_err(io::Error::other)?;
+        if self.activity.lock().unwrap().failed != 0 {
+            return Err(io::Error::other("one or more games could not be archived"));
+        }
+        Ok(())
+    }
+}
 
 #[derive(Clone)]
 pub(crate) struct Replays {
@@ -30,7 +57,9 @@ impl Replays {
         })
     }
 
-    pub fn writer(&self) -> io::Result<mpsc::Sender<Game>> {
+    pub fn writer(&self, activity: SharedActivity) -> io::Result<Writer> {
+        let (done, finished) = oneshot::channel();
+        let state = activity.clone();
         let db = self.db.clone();
         let (send, mut input) = mpsc::channel::<Game>(2);
         std::thread::Builder::new()
@@ -44,12 +73,20 @@ impl Replays {
                             .save(&summary, &bytes)
                             .map_err(io::Error::other)
                     });
+                    let mut a = state.lock().unwrap();
+                    a.pending -= 1;
                     if let Err(e) = result {
+                        a.failed += 1;
                         eprintln!("Could not archive completed game: {e}");
                     }
                 }
+                let _ = done.send(());
             })?;
-        Ok(send)
+        Ok(Writer {
+            send,
+            finished,
+            activity,
+        })
     }
 
     pub fn router(&self) -> Router {

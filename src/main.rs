@@ -91,14 +91,26 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         bots.local_addr()?,
         web.local_addr()?
     );
-    tokio::try_join!(
-        server::run(
-            bots,
-            spectators,
-            options.round_seconds,
-            options.end_card_seconds
-        ),
-        async { axum::serve(web, watch).await },
-    )?;
+    #[cfg(unix)]
+    let shutdown = {
+        use tokio::signal::unix::{SignalKind, signal};
+        let mut term = signal(SignalKind::terminate())?;
+        let mut interrupt = signal(SignalKind::interrupt())?;
+        async move {
+            tokio::select! {
+                _ = term.recv() => {},
+                _ = interrupt.recv() => {},
+            }
+        }
+    };
+    #[cfg(not(unix))]
+    let shutdown = async {
+        let _ = tokio::signal::ctrl_c().await;
+    };
+
+    tokio::select! {
+        result = server::run_until(bots, spectators, options.round_seconds, options.end_card_seconds, shutdown) => result?,
+        result = axum::serve(web, watch) => result?,
+    }
     Ok(())
 }

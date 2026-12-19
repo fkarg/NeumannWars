@@ -168,28 +168,65 @@ pub async fn run(
     play_seconds: NonZeroU16,
     end_card_seconds: u16,
 ) -> io::Result<()> {
+    run_until(
+        listener,
+        spectators,
+        play_seconds,
+        end_card_seconds,
+        std::future::pending(),
+    )
+    .await
+}
+
+/// Stop admitting players on shutdown, finish the playing phase, then flush history.
+pub async fn run_until(
+    listener: TcpListener,
+    spectators: Spectators,
+    play_seconds: NonZeroU16,
+    end_card_seconds: u16,
+    shutdown: impl Future<Output = ()>,
+) -> io::Result<()> {
+    tokio::pin!(shutdown);
+    let mut listener = Some(listener);
     let mut arena = Arena::new(play_seconds, end_card_seconds);
     let mut links = BTreeMap::<u32, Link>::new();
     let mut network_tick = 0;
     let mut ticks = TickSchedule::new(Instant::now());
+    let activity = spectators.activity.clone();
     let history = spectators.history_writer()?;
     let publisher = spectators.publisher()?;
     arena.start_recording();
     publisher.capture(&arena);
+    activity.lock().unwrap().ready = true;
 
-    loop {
+    'serve: loop {
         tokio::select! {
-            _ = sleep_until(ticks.next) => {
+            _ = &mut shutdown, if listener.is_some() => {
+                activity.lock().unwrap().ready = false;
+                listener.take();
+                if links.is_empty() || arena.clock.phase() == Phase::EndCard {
+                    break;
+                }
+            }
+            _ = sleep_until(ticks.next), if !links.is_empty() => {
                 for _ in 0..ticks.take_due(Instant::now()) {
                     network_tick += 1;
                     let playing = arena.clock.phase() == Phase::Playing;
                     read_commands(&mut arena, &mut links, network_tick, playing);
-                    let mut completed = None;
-                    let updates = arena.step_with_round_end(|arena| {
-                        completed = arena.recording.take().and_then(|r| r.finish(arena.tick));
-                    });
-                    if let Some(game) = completed && history.try_send(game).is_err() {
-                        eprintln!("History worker unavailable or full, lost completed game");
+                    let finish = |arena: &mut Arena| {
+                        if let Some(game) = arena.recording.take().and_then(|r| r.finish(arena.tick)) {
+                            history.enqueue(game);
+                        }
+                    };
+                    let updates = arena.step_with_round_end(finish);
+                    // A final empty sample records disconnects before parking. Do not
+                    // carry the old map or an unfinished end card into the next session.
+                    if links.is_empty() && arena.tick != 0 {
+                        finish(&mut arena);
+                        arena.reset_empty_round();
+                    }
+                    if listener.is_none() && (arena.tick == 0 || arena.clock.phase() == Phase::EndCard) {
+                        break 'serve;
                     }
                     if arena.tick == 0 {
                         arena.start_recording();
@@ -200,20 +237,36 @@ pub async fn run(
                     if arena.tick.is_multiple_of(6) {
                         publisher.capture(&arena);
                     }
+                    if links.is_empty() {
+                        break;
+                    }
                 }
             }
-            accepted = listener.accept() => {
+            accepted = async { listener.as_ref().unwrap().accept().await }, if listener.is_some() => {
                 let (socket, _) = accepted?;
                 let Some(id) = (0..CAPACITY).find(|id| !links.contains_key(id)) else { continue };
                 let budget = InputBudget::new(network_tick);
                 let Ok(link) = Link::new(socket, budget) else { continue };
+                if links.is_empty() {
+                    ticks = TickSchedule::new(Instant::now());
+                }
                 arena.add_player(id);
                 let position = arena.player(id).unwrap().position.map(|x| x as f32);
                 broadcast(&mut links, &Event::Position(id, position));
                 links.insert(id, link);
             }
         }
+        let mut a = activity.lock().unwrap();
+        a.connections = links.len();
+        a.playing = !links.is_empty() && arena.clock.phase() == Phase::Playing;
     }
+    drop(links);
+    {
+        let mut a = activity.lock().unwrap();
+        a.connections = 0;
+        a.playing = false;
+    }
+    history.drain().await
 }
 
 fn read_commands(
